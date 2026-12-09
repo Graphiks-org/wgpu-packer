@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import sys
 import unittest
 
@@ -65,6 +67,29 @@ class CI(unittest.TestCase):
         script = open("scripts/cross-link-test.sh").read()
         self.assertIn("headers_compile.c", script)  # embedded C translation unit
         self.assertIn("link_main.c", script)
+
+    def test_shared_packaging_covers_every_shared_target(self):
+        # The `package.sh <target> shared` step gates on a hardcoded fromJSON
+        # allowlist. It must name exactly the v1 targets whose matrix linkage
+        # includes "shared": a target declared shared but missing from the list
+        # silently ships no archive at all (the androidNative gap), and a
+        # static-only target on the list would make package.sh fail (no
+        # shared:* case matches a static-only triple kind it never builds).
+        steps = [
+            s for s in self.wf["jobs"]["build"]["steps"]
+            if s.get("run", "").strip().endswith("shared")
+        ]
+        self.assertEqual(len(steps), 1, "exactly one shared packaging step expected")
+        guard = steps[0]["if"]
+        match = re.search(r"fromJSON\('(\[[^\]]*\])'\)", guard)
+        self.assertIsNotNone(match, f"no fromJSON allowlist found in: {guard}")
+        allowlist = set(json.loads(match.group(1)))
+        expected = {
+            t["kotlinTarget"]
+            for t in matrix.load()["targets"]
+            if t["status"] == "v1" and "shared" in t.get("linkages", ["static", "shared"])
+        }
+        self.assertEqual(allowlist, expected)
 
 
 unittest.main()

@@ -18,11 +18,12 @@ class Matrix(unittest.TestCase):
         v1 = [t for t in matrix.load()["targets"] if t["status"] == "v1"]
         self.assertEqual(len(v1), 10)
 
-    def test_android_targets_are_static_only(self):
-        # The Android targets ship the static linkage only.
+    def test_android_targets_are_static_and_shared(self):
+        # The Android targets ship both linkages (the .so is what a K/N app
+        # loads at runtime).
         for t in matrix.load()["targets"]:
             if t["os"] == "android":
-                self.assertEqual(t["linkages"], ["static"], t["kotlinTarget"])
+                self.assertEqual(t["linkages"], ["static", "shared"], t["kotlinTarget"])
 
     def test_schema(self):
         for t in matrix.load()["targets"]:

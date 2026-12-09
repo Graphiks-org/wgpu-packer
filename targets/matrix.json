@@ -178,7 +178,8 @@
         "null"
       ],
       "linkages": [
-        "static"
+        "static",
+        "shared"
       ],
       "linkLibs": "-llog -landroid -lm -ldl",
       "deployEnv": {
@@ -200,7 +201,8 @@
         "null"
       ],
       "linkages": [
-        "static"
+        "static",
+        "shared"
       ],
       "linkLibs": "-llog -landroid -lm -ldl",
       "deployEnv": {

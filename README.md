@@ -39,8 +39,8 @@ are built by CI and published.
 | `linuxArm64` | vulkan, gl, null | built in CI (`ubuntu-24.04`) |
 | `mingwX64` | d3d12, vulkan, gl, null | built in CI (`ubuntu-24.04`) |
 | `windowsMsvcX64` | d3d12, vulkan, gl, null | built in CI (`windows-2022`) |
-| `androidNativeArm64` | vulkan, gles, null | archive + install; K/N consumption validated during the v1 spike (`arm64-v8a`, static only) |
-| `androidNativeX64` | vulkan, gles, null | built in CI; NDK pinned (static only) |
+| `androidNativeArm64` | vulkan, gles, null | archive + install; K/N consumption validated during the v1 spike (`arm64-v8a`, static + shared) |
+| `androidNativeX64` | vulkan, gles, null | built in CI; NDK pinned (static + shared) |
 
 Dropped targets:
 
@@ -52,8 +52,10 @@ Dropped targets:
 Note: the Android archives are consumed by Kotlin/Native fine — a K/N 2.4.10
 app linking `libwgpu_packer.a` builds, installs and renders on an emulator;
 the linked archive was confirmed to be the packer's (md5 + `wgpu_packer`
-symbols in the final `.so`). Only the static linkage is supported and
-validated; the shared `.so` is not tested.
+symbols in the final `.so`). Both linkages are shipped: the shared archive is
+the cdylib produced by the same cargo invocation as the staticlib, and
+`package.sh`'s `shared:*linux*` case already covers the `*-linux-android`
+triples.
 
 ## Local build
 
