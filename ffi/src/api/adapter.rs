@@ -206,11 +206,33 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
 
         let (desc, device_lost_handler, device_lost_mode, error_callback) = match descriptor {
             Some(descriptor) => {
-                let (desc, error_callback) = follow_chain!(
+                // A descriptor the packer cannot honour (the
+                // CompatibilityModeLimits chain) rejects the request without
+                // panicking: the callback still settles — with an error
+                // status and the reason — and the caller gets a valid future.
+                let (desc, error_callback) = match follow_chain!(
                     map_device_descriptor((descriptor, base_limits),
                     WGPUSType_DeviceExtras => native::WGPUDeviceExtras,
                     WGPUSType_ExperimentalFeaturesExtras => native::WGPUExperimentalFeaturesExtras)
-                );
+                ) {
+                    Ok(mapped) => mapped,
+                    Err(message) => {
+                        let future_id = future::register(&context, callback_info.mode, Source::Cpu);
+                        future::complete(
+                            future_id,
+                            Box::new(move || {
+                                callback(
+                                    native::WGPURequestDeviceStatus_Error,
+                                    std::ptr::null_mut(),
+                                    str_into_string_view(&message),
+                                    userdata.get_1(),
+                                    userdata.get_2(),
+                                );
+                            }),
+                        );
+                        return native::WGPUFuture { id: future_id };
+                    }
+                };
                 // Mode 0 (INIT macro) normalizes to WaitAnyOnly + warning,
                 // like every other CallbackInfo.
                 let device_lost_mode =
