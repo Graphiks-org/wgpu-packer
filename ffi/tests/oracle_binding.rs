@@ -700,6 +700,107 @@ fn wait_any_validation_and_device_lost_future() {
     }
 }
 
+/// Raw native destroy (the C entry point, outside a binding wrapper):
+/// the shim registers the engine's DeviceLostClosure at device creation,
+/// so the loss is delivered at the next poll with the engine's reason
+/// (Destroyed) — exactly once.
+#[test]
+fn raw_destroy_delivers_the_device_lost_callback() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            // machine without a GPU: the GPU chain is not testable here
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        static LOST_FIRED: AtomicUsize = AtomicUsize::new(0);
+        static LOST_REASON: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn on_lost(
+            device: *const WGPUDevice,
+            reason: WGPUDeviceLostReason,
+            message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            LOST_FIRED.fetch_add(1, Ordering::SeqCst);
+            LOST_REASON.store(reason as usize, Ordering::SeqCst);
+            // The engine hands an empty message on a plain destroy; the
+            // bytes, present or not, must at least be readable UTF-8.
+            let bytes = string_view_bytes(&message);
+            assert!(std::str::from_utf8(&bytes).is_ok(), "message must be valid UTF-8");
+            // webgpu.h ownership: the handle passed to the callback belongs
+            // to it (the packer transferred one strong reference) — release.
+            wgpu_packer::wgpuDeviceRelease(*device);
+        }
+        unsafe extern "C" fn on_uncaptured_error(
+            _device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+        }
+        unsafe extern "C" fn on_device(
+            _status: WGPURequestDeviceStatus,
+            device: WGPUDevice,
+            _message: WGPUStringView,
+            userdata1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            *(userdata1 as *mut usize) = device as usize;
+        }
+
+        let mut slot: usize = 0;
+        let mut desc = zeroed::<WGPUDeviceDescriptor>();
+        desc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured_error);
+        desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+        desc.deviceLostCallbackInfo.callback = Some(on_lost);
+        let mut cb_info = zeroed::<WGPURequestDeviceCallbackInfo>();
+        cb_info.mode = WGPUCallbackMode_AllowSpontaneous;
+        cb_info.callback = Some(on_device);
+        cb_info.userdata1 = &mut slot as *mut usize as *mut core::ffi::c_void;
+        wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        // Raw destroy, then a plain poll: the closure registered on the
+        // engine side fires there, the sink delivers the callback
+        // (AllowSpontaneous: before the poll returns).
+        wgpu_packer::wgpuDeviceDestroy(device);
+        assert_eq!(
+            LOST_FIRED.load(Ordering::SeqCst),
+            0,
+            "destroy alone delivers nothing: the loss is discovered at the next maintain"
+        );
+        wgpu_packer::wgpuDevicePoll(device, false, None);
+        assert_eq!(
+            LOST_FIRED.load(Ordering::SeqCst),
+            1,
+            "raw destroy must deliver the loss callback at the next poll"
+        );
+        assert_eq!(
+            LOST_REASON.load(Ordering::SeqCst),
+            WGPUDeviceLostReason_Destroyed as usize,
+            "the engine reports Destroyed for an explicit destroy"
+        );
+
+        // Delivered only ONCE: further polls must not re-deliver.
+        wgpu_packer::wgpuDevicePoll(device, false, None);
+        assert_eq!(
+            LOST_FIRED.load(Ordering::SeqCst),
+            1,
+            "the loss event is delivered only once"
+        );
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 #[test]
 fn timed_wait_any_feature_and_delivery_modes() {
     unsafe {
