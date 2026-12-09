@@ -667,6 +667,7 @@ fn wait_any_validation_and_device_lost_future() {
             WGPUWaitStatus_Error,
             "timeoutNS > 0 requires the TimedWaitAny feature at creation"
         );
+        assert_eq!(info.completed, 0, "the gate consumes nothing");
 
         // Invalid futures: zero id, duplicate.
         let mut null_info = WGPUFutureWaitInfo {
@@ -802,6 +803,53 @@ fn raw_destroy_delivers_the_device_lost_callback() {
 }
 
 #[test]
+fn instance_creation_gates_unknown_features_and_timed_waits() {
+    unsafe {
+        // NULL descriptor: no requiredFeatures possible, TimedWaitAny stays
+        // disabled — same contract as an empty feature list.
+        let instance = wgpu_packer::wgpuCreateInstance(None);
+        assert!(!instance.is_null(), "wgpuCreateInstance(NULL) is valid");
+
+        // webgpu.h: an unsupported required feature makes the call return
+        // NULL (a log is the only report, no error sink exists yet).
+        let mut bad = zeroed::<WGPUInstanceDescriptor>();
+        let bad_features = [WGPUInstanceFeatureName_Force32];
+        bad.requiredFeatures = bad_features.as_ptr();
+        bad.requiredFeatureCount = 1;
+        assert!(
+            wgpu_packer::wgpuCreateInstance(Some(&bad)).is_null(),
+            "unsupported instance feature => NULL"
+        );
+
+        // The feature-less instance runs untimed waits; a timed one is
+        // refused by the gate (Error, never a blocking wait).
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let device = request_first_device(adapter);
+        assert!(!device.is_null());
+        let lost = wgpu_packer::wgpuDeviceGetLostFuture(device);
+        let mut info = WGPUFutureWaitInfo {
+            future: lost,
+            completed: 0,
+        };
+        assert_eq!(
+            wgpu_packer::wgpuInstanceWaitAny(instance, 1, &mut info, 1),
+            WGPUWaitStatus_Error,
+            "timeoutNS > 0 without the feature => Error (the gate, not TimedOut)"
+        );
+        assert_eq!(info.completed, 0);
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+#[test]
 fn timed_wait_any_feature_and_delivery_modes() {
     unsafe {
         // Instance with the TimedWaitAny feature requested at creation.
@@ -886,6 +934,46 @@ fn timed_wait_any_feature_and_delivery_modes() {
             "expired after the timeout (5 ms)"
         );
         assert_eq!(lost_info.completed, 0, "no completion reported");
+
+        // Mixed Sources: a timed wait covering futures from two queues (two
+        // devices on the adapter) is invalid => Error, before any wait. The
+        // WaitAnyOnly callbacks stay undelivered (purged with the instance).
+        let device2 = request_first_device(adapter);
+        assert!(!device2.is_null(), "second device for the mixed-sources oracle");
+        unsafe extern "C" fn on_work_done_never(
+            _status: WGPUQueueWorkDoneStatus,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+        }
+        let mut wd_cb = zeroed::<WGPUQueueWorkDoneCallbackInfo>();
+        wd_cb.mode = WGPUCallbackMode_WaitAnyOnly;
+        wd_cb.callback = Some(on_work_done_never);
+        let queue1 = wgpu_packer::wgpuDeviceGetQueue(device);
+        let queue2 = wgpu_packer::wgpuDeviceGetQueue(device2);
+        let work1 = wgpu_packer::wgpuQueueOnSubmittedWorkDone(queue1, wd_cb);
+        let work2 = wgpu_packer::wgpuQueueOnSubmittedWorkDone(queue2, wd_cb);
+        let mut mixed = [
+            WGPUFutureWaitInfo {
+                future: work1,
+                completed: 0,
+            },
+            WGPUFutureWaitInfo {
+                future: work2,
+                completed: 0,
+            },
+        ];
+        assert_eq!(
+            wgpu_packer::wgpuInstanceWaitAny(instance, 2, mixed.as_mut_ptr(), 5_000_000),
+            WGPUWaitStatus_Error,
+            "timed wait mixing several queues => Error (webgpu.h Mixed Sources)"
+        );
+        assert_eq!(mixed[0].completed, 0, "Error leaves the list untouched");
+        assert_eq!(mixed[1].completed, 0, "Error leaves the list untouched");
+        wgpu_packer::wgpuQueueRelease(queue1);
+        wgpu_packer::wgpuQueueRelease(queue2);
+        wgpu_packer::wgpuDeviceRelease(device2);
 
         // AllowProcessEvents mode: completion at device poll, callback
         // delivered by wgpuInstanceProcessEvents (not before).
