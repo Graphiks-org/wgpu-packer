@@ -260,6 +260,35 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                         device_lost: atomic::AtomicBool::new(false),
                     }
                 });
+
+                // Engine-side loss closure: wgpu-core invokes it when the
+                // device is destroyed (destroy detection at the next
+                // maintain, reason Destroyed) or really lost (hal error,
+                // reason Unknown + message). Without this registration a
+                // device destroyed directly through the native C API —
+                // outside a binding wrapper that would synthesize the loss
+                // — delivers no loss event at all. The report is forwarded
+                // to the error sink: the single delivery path of the
+                // deviceLostCallbackInfo (once-only, lost future completed
+                // there, never on a dangling handle). The closure only
+                // holds the sink (which holds the device weakly): no
+                // ownership cycle.
+                let closure_sink = device_impl.error_sink.clone();
+                context.device_set_device_lost_closure(
+                    device_id,
+                    Box::new(move |reason: wgt::DeviceLostReason, message: String| {
+                        // wgt and webgpu.h number the variants differently
+                        // (0/1 vs 1/2): explicit mapping, no transmute.
+                        let reason = match reason {
+                            wgt::DeviceLostReason::Unknown => native::WGPUDeviceLostReason_Unknown,
+                            wgt::DeviceLostReason::Destroyed => {
+                                native::WGPUDeviceLostReason_Destroyed
+                            }
+                        };
+                        closure_sink.lock().handle_device_lost(reason, message);
+                    }),
+                );
+
                 let mut device = future::OwnedHandle::new(Arc::into_raw(device_impl) as *mut WGPUDeviceImpl);
 
                 future::complete(

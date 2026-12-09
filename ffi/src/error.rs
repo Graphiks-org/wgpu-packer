@@ -88,46 +88,61 @@ impl ErrorSinkRaw {
         }
     }
 
+    /// Engine-side loss report — the invocation of wgpu-core's
+    /// DeviceLostClosure registered at device creation (adapter.rs), and
+    /// the shim-side reports routed by handle_error. Loss is delivered
+    /// only ONCE: the first report creates the lost future if
+    /// wgpuDeviceGetLostFuture has not been called yet, then completes
+    /// it — delivery (immediate or deferred) follows the mode of the
+    /// deviceLostCallbackInfo. Subsequent reports are ignored (any
+    /// post-loss operation fails with DeviceError::Lost).
+    pub(crate) fn handle_device_lost(
+        &mut self,
+        reason: native::WGPUDeviceLostReason,
+        message: String,
+    ) {
+        if let Some(device) = self.device.upgrade() {
+            if !device.device_lost.swap(true, atomic::Ordering::SeqCst) {
+                // Lock order: sink (held by the caller) then
+                // lost_future — never the reverse.
+                let future_id = {
+                    let mut lost = device.lost_future.lock();
+                    match *lost {
+                        Some(id) => id,
+                        None => {
+                            let id = crate::future::register(
+                                &device.context,
+                                self.device_lost_mode,
+                                crate::future::Source::Cpu,
+                            );
+                            *lost = Some(id);
+                            id
+                        }
+                    }
+                };
+                let payload = lost_callback_payload(
+                    &self.device_lost_handler,
+                    device,
+                    reason,
+                    message,
+                );
+                crate::future::complete(future_id, payload);
+            }
+        }
+        // Device already destroyed (upgrade failed): no object left to
+        // notify — the callback is never fired on a dangling
+        // handle.
+    }
+
     fn handle_error(&mut self, err: crate::Error) {
         let (typ, filter) = match err {
             crate::Error::DeviceLost { .. } => {
-                // Loss is delivered only ONCE: the first report creates
-                // the lost future if wgpuDeviceGetLostFuture has not been called
-                // yet, then completes it — delivery (immediate or deferred)
-                // follows the mode of the deviceLostCallbackInfo. Subsequent
-                // reports are ignored (any post-loss operation fails
-                // with DeviceError::Lost).
+                // Shim-side report (a wgc error chain routed here). The
+                // engine's own reports come through the DeviceLostClosure
+                // registered at device creation (adapter.rs) — the sink
+                // reason stays Destroyed here, the historical behaviour.
                 let message = err.to_string();
-                if let Some(device) = self.device.upgrade() {
-                    if !device.device_lost.swap(true, atomic::Ordering::SeqCst) {
-                        // Lock order: sink (held by the caller) then
-                        // lost_future — never the reverse.
-                        let future_id = {
-                            let mut lost = device.lost_future.lock();
-                            match *lost {
-                                Some(id) => id,
-                                None => {
-                                    let id = crate::future::register(
-                                        &device.context,
-                                        self.device_lost_mode,
-                                        crate::future::Source::Cpu,
-                                    );
-                                    *lost = Some(id);
-                                    id
-                                }
-                            }
-                        };
-                        let payload = lost_callback_payload(
-                            &self.device_lost_handler,
-                            device,
-                            message,
-                        );
-                        crate::future::complete(future_id, payload);
-                    }
-                }
-                // Device already destroyed (upgrade failed): no object left to
-                // notify — the callback is never fired on a dangling
-                // handle.
+                self.handle_device_lost(native::WGPUDeviceLostReason_Destroyed, message);
                 return;
             }
             crate::Error::OutOfMemory { .. } => (
@@ -293,14 +308,16 @@ pub(crate) fn route_async_pipeline_error(
     )
 }
 
-/// "device lost" payload: fires the deviceLostCallbackInfo (reason
-/// `Destroyed` — wgc 30 does not expose the real cause of the loss). The handle
-/// is owned by the payload (`OwnedHandle`): the reference lives until
-/// delivery (or cancellation at instance destruction), never a
-/// dangling pointer on deferred delivery.
+/// "device lost" payload: fires the deviceLostCallbackInfo with the
+/// reason of the report (the engine's `Destroyed`/`Unknown` through the
+/// registered DeviceLostClosure, `Destroyed` for the shim-side reports).
+/// The handle is owned by the payload (`OwnedHandle`): the reference
+/// lives until delivery (or cancellation at instance destruction), never
+/// a dangling pointer on deferred delivery.
 pub(crate) fn lost_callback_payload(
     handler: &DeviceLostCallback,
     device: Arc<WGPUDeviceImpl>,
+    reason: native::WGPUDeviceLostReason,
     message: String,
 ) -> crate::future::Payload {
     let callback = handler.callback;
@@ -312,7 +329,7 @@ pub(crate) fn lost_callback_payload(
             unsafe {
                 callback(
                     &device,
-                    native::WGPUDeviceLostReason_Destroyed,
+                    reason,
                     str_into_string_view(&message),
                     userdata.get_1(),
                     userdata.get_2(),
