@@ -9,7 +9,7 @@ import matrix  # noqa: E402
 
 
 class AndroidTargets(unittest.TestCase):
-    """The Android targets are validated: static linkage only, on arm64."""
+    """The Android targets are validated: both linkages, on arm64 and x86_64."""
 
     NAMES = ("androidNativeArm64", "androidNativeX64")
 
@@ -18,10 +18,10 @@ class AndroidTargets(unittest.TestCase):
         for name in self.NAMES:
             self.assertEqual(entries[name]["status"], "v1", name)
 
-    def test_static_linkage_only(self):
+    def test_static_and_shared_linkage(self):
         entries = {t["kotlinTarget"]: t for t in matrix.load()["targets"]}
         for name in self.NAMES:
-            self.assertEqual(entries[name]["linkages"], ["static"], name)
+            self.assertEqual(entries[name]["linkages"], ["static", "shared"], name)
 
     def test_link_flags_cover_the_rust_runtime(self):
         entries = {t["kotlinTarget"]: t for t in matrix.load()["targets"]}

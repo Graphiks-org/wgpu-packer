@@ -147,7 +147,10 @@ jobs:
       - run: ./scripts/build-target.sh ${{ matrix.target }} # + the header/symbol audit (tests/checks.py)
       - run: ./scripts/cross-link-test.sh ${{ matrix.target }} # compile + cross static link
       - run: ./scripts/package.sh ${{ matrix.target }} static
-      - if: contains(fromJSON('["macosArm64","macosX64","linuxX64","linuxArm64","windowsMsvcX64","mingwX64"]'), matrix.target)
+      # package.sh's shared:*linux* case covers the *-linux-android triples:
+      # the cdylib (.so) is produced by the same cargo invocation as the
+      # staticlib, with the NDK linker.
+      - if: contains(fromJSON('["macosArm64","macosX64","linuxX64","linuxArm64","windowsMsvcX64","mingwX64","androidNativeArm64","androidNativeX64"]'), matrix.target)
         run: ./scripts/package.sh ${{ matrix.target }} shared
       - uses: actions/upload-artifact@v4
         with:
