@@ -375,23 +375,12 @@ map_enum!(
     AutoFinish
 );
 
-/// Panics when a chained struct the packer cannot honour is present.
-///
-/// Silently ignoring a chain makes the caller believe a limit or an option is
-/// applied. The packer's convention for an unsupported request is to abort
-/// loudly (GUIDE §6), so this keeps the two halves consistent.
-unsafe fn reject_unsupported_chain(
-    mut chain: *const native::WGPUChainedStruct,
-    rejected: &[native::WGPUSType],
-    name: &str,
-) {
-    while let Some(link) = unsafe { chain.as_ref() } {
-        if rejected.contains(&link.sType) {
-            panic!("{name} is not supported by this packer");
-        }
-        chain = link.next;
-    }
-}
+/// The compatibility-profile per-stage storage limits the engine cannot
+/// honour: wgpu-types has no matching `Limits` fields, so chaining this
+/// struct would silently drop every value. The chain is rejected with the
+/// request's error status instead (see `map_device_descriptor`).
+const COMPATIBILITY_MODE_LIMITS_STYPE: native::WGPUSType =
+    native::WGPUSType_CompatibilityModeLimits;
 
 /// Maps the DX12 shader-model cap. `WGPUDxcMaxShaderModel_Force32` and any
 /// value above V6_9 leave the choice to wgpu (the default token).
@@ -545,11 +534,32 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
     base_limits: wgt::Limits,
     extras: Option<&native::WGPUDeviceExtras>,
     experimental_extras: Option<&native::WGPUExperimentalFeaturesExtras>,
-) -> (
-    wgt::DeviceDescriptor<wgc::Label<'a>>,
-    Option<UncapturedErrorCallback>,
-) {
-    (
+) -> Result<(wgt::DeviceDescriptor<wgc::Label<'a>>, Option<UncapturedErrorCallback>), String> {
+    // wgpu-types has no compatibility-profile limit fields, so a caller that
+    // chains WGPUCompatibilityModeLimits would believe the per-stage storage
+    // limits are enforced when they would be silently dropped. The engine
+    // cannot honour the chain, so the request is rejected with an error
+    // result instead of ignoring it — and instead of panicking: a contained
+    // panic on the request path would leave the caller's callback unsettled.
+    if let Some(compat) = unsafe { des.requiredLimits.as_ref() }.and_then(|limits| unsafe {
+        crate::utils::chain_entry::<native::WGPUCompatibilityModeLimits>(
+            limits.nextInChain,
+            COMPATIBILITY_MODE_LIMITS_STYPE,
+        )
+    }) {
+        return Err(format!(
+            "WGPUCompatibilityModeLimits is not supported by this packer: \
+             maxStorageBuffersInVertexStage={}, maxStorageTexturesInVertexStage={}, \
+             maxStorageBuffersInFragmentStage={}, maxStorageTexturesInFragmentStage={} \
+             cannot be enforced and would be silently ignored. Drop the chain from \
+             WGPULimits.nextInChain and request the supported limits instead.",
+            compat.maxStorageBuffersInVertexStage,
+            compat.maxStorageTexturesInVertexStage,
+            compat.maxStorageBuffersInFragmentStage,
+            compat.maxStorageTexturesInFragmentStage,
+        ));
+    }
+    Ok((
         wgt::DeviceDescriptor {
             label: string_view_into_label(des.label),
             required_features: map_features(make_slice(
@@ -557,16 +567,9 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 des.requiredFeatureCount,
             )),
             required_limits: match unsafe { des.requiredLimits.as_ref() } {
+                // The CompatibilityModeLimits chain was rejected above; what
+                // remains here maps through follow_chain (NativeLimits only).
                 Some(required_limits) => unsafe {
-                    // wgpu-types has no compatibility-profile limit fields, so
-                    // a caller that chains WGPUCompatibilityModeLimits would
-                    // believe the limits are enforced when they are not.
-                    // Reject the chain rather than ignore it.
-                    reject_unsupported_chain(
-                        required_limits.nextInChain,
-                        &[native::WGPUSType_CompatibilityModeLimits],
-                        "WGPUCompatibilityModeLimits",
-                    );
                     follow_chain!(
                         map_required_limits((required_limits, base_limits),
                         WGPUSType_NativeLimits => native::WGPUNativeLimits)
@@ -614,7 +617,7 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 userdata: new_userdata!(des.uncapturedErrorCallbackInfo),
             }),
         },
-    )
+    ))
 }
 
 #[inline]
@@ -2500,6 +2503,61 @@ mod tests {
         let native =
             to_native_texture_format(wgt::TextureFormat::P010).expect("P010 has a constant");
         assert_eq!(map_texture_format(native), Some(wgt::TextureFormat::P010));
+    }
+
+    /// Regression: chaining WGPUCompatibilityModeLimits panicked inside
+    /// map_device_descriptor. The FFI wrapper contains the panic, but the
+    /// device request's callback then never settles (the consumer sees a
+    /// dead request). The chain must come back as a rejection instead, and
+    /// the same descriptor without the chain must still map.
+    #[test]
+    fn compatibility_mode_limits_chain_is_rejected_not_panicked() {
+        let compat = native::WGPUCompatibilityModeLimits {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_CompatibilityModeLimits,
+            },
+            maxStorageBuffersInVertexStage: 4,
+            maxStorageTexturesInVertexStage: 2,
+            maxStorageBuffersInFragmentStage: 8,
+            maxStorageTexturesInFragmentStage: 4,
+        };
+        // Both structs are plain repr(C) PODs (integers, raw pointers,
+        // Option<fn> callbacks): zeroed is a valid "everything absent"
+        // descriptor, with only the chain pointers wired up by hand.
+        let mut limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+        limits.nextInChain = std::ptr::addr_of!(compat.chain).cast_mut();
+        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.requiredLimits = &limits;
+
+        let Err(message) = (
+            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
+        ) else {
+            panic!("WGPUCompatibilityModeLimits must be rejected, not mapped");
+        };
+        assert!(
+            message.contains("WGPUCompatibilityModeLimits"),
+            "the rejection should name the chain: {message}"
+        );
+        assert!(
+            message.contains("maxStorageBuffersInVertexStage=4"),
+            "the rejection should report the requested values: {message}"
+        );
+
+        // Control: without the chain, the same descriptor maps and the
+        // request would proceed — the rejection targets the chain only.
+        // Note the zeroed struct's fields are 0, which map_required_limits
+        // honours as explicit overrides; one field is set here to check the
+        // request path applies the requested limits.
+        let mut plain: native::WGPULimits = unsafe { std::mem::zeroed() };
+        plain.maxBindGroups = 8;
+        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.requiredLimits = &plain;
+        let (desc, error_callback) =
+            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
+                .expect("a descriptor without the chain must map");
+        assert_eq!(desc.required_limits.max_bind_groups, 8);
+        assert!(error_callback.is_none());
     }
 
     #[test]
