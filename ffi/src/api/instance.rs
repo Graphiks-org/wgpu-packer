@@ -5,7 +5,7 @@ use crate::conv::{
     map_instance_descriptor, map_surface, CreateSurfaceParams,
 };
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{atomic, Arc};
 use std::time::{Duration, Instant};
 use crate::utils::{make_slice, str_into_string_view, string_view_into_str};
 
@@ -60,6 +60,7 @@ pub unsafe extern "C" fn wgpuCreateInstance(
         Arc::into_raw(Arc::new(WGPUInstanceImpl {
             context: Arc::new(Context::new("wgpu", instance_desc, None)),
             timed_wait_any,
+            destroyed_devices: Mutex::default(),
         }))
         },
     )
@@ -262,6 +263,57 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
     )
 }
 
+/// Instance-level progression of the handles destroyed through the raw C
+/// entry point (`wgpuDeviceDestroy`, outside a binding wrapper).
+///
+/// wgpu-core keeps a destroyed device in its hub (the destroy only clears
+/// the valid flag) and its registered DeviceLostClosure fires at the next
+/// maintain. The shim's registry makes that delivery a contract at
+/// instance level instead of a detail of wgc's poll-all iteration: every
+/// instance-level progression maintains the tracked destroyed handles with
+/// the same non-blocking device poll `wgpuDevicePoll` uses, until the sink
+/// delivers their loss (exactly once), then stops tracking.
+///
+/// Work per call is capped at one non-blocking poll per tracked handle —
+/// O(tracked), never a wait. Lifetime rules: the entries hold the device
+/// weakly; an entry whose handle is gone (released) is dropped on sight, a
+/// released device is never touched. The locks are never held while
+/// callbacks may fire (a loss or submission callback may re-enter the
+/// instance API).
+pub(crate) fn maintain_destroyed_devices(instance: &WGPUInstanceImpl, fn_ident: &'static str) {
+    // Take the tracked list out: the polls below fire user callbacks —
+    // nothing may be locked while they run. A destroy concurrent with this
+    // call pushes its entry into the fresh Vec; the kept entries are
+    // appended back (order is irrelevant).
+    let tracked = std::mem::take(&mut *instance.destroyed_devices.lock());
+    let mut kept = Vec::with_capacity(tracked.len());
+    for entry in tracked {
+        // Handle gone (released and dropped): nothing left to notify.
+        let Some(device) = entry.upgrade() else {
+            continue;
+        };
+        // The loss is already reported (the sink delivers exactly once):
+        // stop tracking, the handle has nothing more to wait for.
+        if device.device_lost.load(atomic::Ordering::SeqCst) {
+            continue;
+        }
+        match device.context.device_poll(device.id, wgt::PollType::Poll) {
+            Ok(_) => (),
+            // A poll error is most often a device loss — a normal event
+            // that the sink reports (like wgpuDevicePoll). The progression
+            // itself is never fatal.
+            Err(cause) => handle_error(&device.error_sink, cause, None, fn_ident),
+        }
+        // Keep tracking until the sink confirms the delivery.
+        if !device.device_lost.load(atomic::Ordering::SeqCst) {
+            kept.push(entry);
+        }
+    }
+    if !kept.is_empty() {
+        instance.destroyed_devices.lock().extend(kept);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wgpuInstanceProcessEvents(instance: native::WGPUInstance) {
     crate::ffi_utils::contain_entry(
@@ -279,6 +331,11 @@ pub unsafe extern "C" fn wgpuInstanceProcessEvents(instance: native::WGPUInstanc
             // process-events call itself is never fatal.
             Err(cause) => log::error!("wgpuInstanceProcessEvents: {cause}"),
         }
+
+        // The raw-destroyed handles are maintained explicitly (cf.
+        // maintain_destroyed_devices) BEFORE the sweep: a loss completed
+        // here in AllowProcessEvents mode is delivered by this very call.
+        maintain_destroyed_devices(instance, "wgpuInstanceProcessEvents");
 
         // Delivery of the AllowProcessEvents callbacks completed during the poll
         // (the AllowSpontaneous ones are already fired at their completion).
@@ -526,6 +583,10 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
                     return native::WGPUWaitStatus_Error;
                 }
             }
+            // Same progression as ProcessEvents (the documented
+            // equivalent): the raw-destroyed handles are maintained before
+            // the sweep.
+            maintain_destroyed_devices(instance, "wgpuInstanceWaitAny");
             future::sweep_process_events(context);
             return native::WGPUWaitStatus_Success;
         }
@@ -593,7 +654,15 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
             let mut completed: Vec<u64> = payloads.iter().map(|(id, _)| *id).collect();
 
             if completed.is_empty() {
-                let (poll, notified) = future::run_in_wait_scope(|| context.poll_all_devices(false));
+                // The wait scope records the AllowSpontaneous futures
+                // completed during the poll; the destroyed handles are
+                // maintained inside it too, so a loss delivered there
+                // counts as a completion of this wait.
+                let (poll, notified) = future::run_in_wait_scope(|| {
+                    let poll = context.poll_all_devices(false);
+                    maintain_destroyed_devices(instance, "wgpuInstanceWaitAny");
+                    poll
+                });
                 match poll {
                     Ok(_queue_empty) => (),
                     Err(cause) => {

@@ -1242,12 +1242,32 @@ pub unsafe extern "C" fn wgpuDeviceDestroy(device: native::WGPUDevice) {
         (),
         || {
 
-        let (device_id, context) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context)
-        };
+        let device = device.as_ref().expect("invalid device");
+        device.context.device_destroy(device.id);
 
-        context.device_destroy(device_id);
+        // Loss already reported (repeated destroy on a lost device):
+        // nothing left to track.
+        if device.device_lost.load(atomic::Ordering::SeqCst) {
+            return;
+        }
+
+        // Track the destroyed handle for the instance-level progression:
+        // wgpu-core only clears the valid flag and leaves the device in its
+        // hub — the registered DeviceLostClosure fires at the next maintain.
+        // The registry (instance-side, weak entries) makes that delivery a
+        // shim contract at ProcessEvents/WaitAny instead of a detail of
+        // wgc's poll-all iteration; the entry dies with the sink's
+        // once-only delivery or with the handle itself. The entry holds the
+        // device weakly: a consumer that Releases right after the destroy
+        // (the documented pattern) is never touched — wgc's own final
+        // maintain (Drop) has then already consumed the closure, and a
+        // released handle never fires a callback.
+        device
+            .adapter
+            .instance
+            .destroyed_devices
+            .lock()
+            .push(device.self_weak.clone());
         },
     )
 }

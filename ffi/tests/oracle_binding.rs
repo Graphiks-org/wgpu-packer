@@ -802,6 +802,188 @@ fn raw_destroy_delivers_the_device_lost_callback() {
     }
 }
 
+/// Raw native destroy (the C entry point, outside a binding wrapper) with
+/// instance-level progression: the consumer drives events with
+/// `wgpuInstanceProcessEvents` and never polls the device explicitly.
+/// The destroyed handle must be maintained there: the loss is delivered
+/// exactly once, with the engine's reason (Destroyed).
+#[test]
+fn raw_destroy_delivers_the_loss_at_instance_process_events() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            // machine without a GPU: the GPU chain is not testable here
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        static LOST_FIRED: AtomicUsize = AtomicUsize::new(0);
+        static LOST_REASON: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn on_lost(
+            device: *const WGPUDevice,
+            reason: WGPUDeviceLostReason,
+            message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            LOST_FIRED.fetch_add(1, Ordering::SeqCst);
+            LOST_REASON.store(reason as usize, Ordering::SeqCst);
+            let bytes = string_view_bytes(&message);
+            assert!(std::str::from_utf8(&bytes).is_ok(), "message must be valid UTF-8");
+            // webgpu.h ownership: the handle passed to the callback belongs
+            // to it (the packer transferred one strong reference) — release.
+            wgpu_packer::wgpuDeviceRelease(*device);
+        }
+        unsafe extern "C" fn on_uncaptured_error(
+            _device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+        }
+        unsafe extern "C" fn on_device(
+            _status: WGPURequestDeviceStatus,
+            device: WGPUDevice,
+            _message: WGPUStringView,
+            userdata1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            *(userdata1 as *mut usize) = device as usize;
+        }
+
+        let mut slot: usize = 0;
+        let mut desc = zeroed::<WGPUDeviceDescriptor>();
+        desc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured_error);
+        // AllowProcessEvents: the delivery path of a consumer that only
+        // drives wgpuInstanceProcessEvents (the loss future completes
+        // during the progression, the callback is delivered by its sweep).
+        desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowProcessEvents;
+        desc.deviceLostCallbackInfo.callback = Some(on_lost);
+        let mut cb_info = zeroed::<WGPURequestDeviceCallbackInfo>();
+        cb_info.mode = WGPUCallbackMode_AllowSpontaneous;
+        cb_info.callback = Some(on_device);
+        cb_info.userdata1 = &mut slot as *mut usize as *mut core::ffi::c_void;
+        wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        // Raw destroy, then instance-level progression ONLY (no device
+        // poll): the destroyed handle is maintained by ProcessEvents.
+        wgpu_packer::wgpuDeviceDestroy(device);
+        assert_eq!(
+            LOST_FIRED.load(Ordering::SeqCst),
+            0,
+            "destroy alone delivers nothing: the loss is discovered at the next maintain"
+        );
+        for _ in 0..50 {
+            wgpu_packer::wgpuInstanceProcessEvents(instance);
+        }
+        assert_eq!(
+            LOST_FIRED.load(Ordering::SeqCst),
+            1,
+            "raw destroy must deliver the loss callback through instance-level progression"
+        );
+        assert_eq!(
+            LOST_REASON.load(Ordering::SeqCst),
+            WGPUDeviceLostReason_Destroyed as usize,
+            "the engine reports Destroyed for an explicit destroy"
+        );
+
+        // Delivered only ONCE: further progression must not re-deliver.
+        for _ in 0..5 {
+            wgpu_packer::wgpuInstanceProcessEvents(instance);
+        }
+        assert_eq!(
+            LOST_FIRED.load(Ordering::SeqCst),
+            1,
+            "the loss event is delivered only once"
+        );
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// Raw destroy followed by an immediate Release (the consumer may drop the
+/// handle before any progression): the registry holds the device weakly —
+/// the released handle is never touched, so nothing is delivered (the shim
+/// never fires a callback on a dangling handle, GUIDE §4) and the
+/// progression stays silent and safe.
+#[test]
+fn raw_destroy_then_release_delivers_nothing_and_stays_safe() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        static RELEASED_LOST_FIRED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_lost(
+            _device: *const WGPUDevice,
+            _reason: WGPUDeviceLostReason,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            RELEASED_LOST_FIRED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn on_uncaptured_error(
+            _device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+        }
+        unsafe extern "C" fn on_device(
+            _status: WGPURequestDeviceStatus,
+            device: WGPUDevice,
+            _message: WGPUStringView,
+            userdata1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            *(userdata1 as *mut usize) = device as usize;
+        }
+
+        let mut slot: usize = 0;
+        let mut desc = zeroed::<WGPUDeviceDescriptor>();
+        desc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured_error);
+        desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowProcessEvents;
+        desc.deviceLostCallbackInfo.callback = Some(on_lost);
+        let mut cb_info = zeroed::<WGPURequestDeviceCallbackInfo>();
+        cb_info.mode = WGPUCallbackMode_AllowSpontaneous;
+        cb_info.callback = Some(on_device);
+        cb_info.userdata1 = &mut slot as *mut usize as *mut core::ffi::c_void;
+        wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        // Destroy, then Release BEFORE any progression: the handle (and its
+        // error sink) is gone when the instance events run next.
+        wgpu_packer::wgpuDeviceDestroy(device);
+        wgpu_packer::wgpuDeviceRelease(device);
+        for _ in 0..10 {
+            wgpu_packer::wgpuInstanceProcessEvents(instance);
+            wgpu_packer::wgpuInstanceWaitAny(instance, 0, std::ptr::null_mut(), 0);
+        }
+        assert_eq!(
+            RELEASED_LOST_FIRED.load(Ordering::SeqCst),
+            0,
+            "a released handle never fires the loss callback (no delivery on a dangling device)"
+        );
+
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 #[test]
 fn instance_creation_gates_unknown_features_and_timed_waits() {
     unsafe {
