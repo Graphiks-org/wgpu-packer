@@ -113,8 +113,12 @@ Android: `-llog -landroid` · Windows MSVC: `user32 gdi32 dxgi d3d12 dxguid` · 
 - **Device loss** is not a programming error (GPU reset, Android thermal,
   Windows TDR): also set `deviceLostCallbackInfo.callback` on every device
   to be notified and be able to rebuild your resources. Loss is detected
-  when it surfaces (poll or error), with no dedicated thread; the loss
-  future (`wgpuDeviceGetLostFuture`, stable id per device) follows this
+  when it surfaces — a device poll (`wgpuDevicePoll`) or an error, and an
+  explicit destroy (`wgpuDeviceDestroy`) is discovered by the instance-level
+  progression as well (`wgpuInstanceProcessEvents`, `wgpuInstanceWaitAny`:
+  destroyed handles are maintained there until the callback fires, with no
+  wait and no touch of a released handle), with no dedicated thread; the
+  loss future (`wgpuDeviceGetLostFuture`, stable id per device) follows this
   callback's mode.
 
 ## Parity extensions (chains, flags and entry points)

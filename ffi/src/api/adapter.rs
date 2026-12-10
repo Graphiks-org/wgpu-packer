@@ -278,6 +278,10 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                             id: queue_id,
                         }),
                         error_sink: error_sink.clone(),
+                        // Same weak as the sink's, kept on the object: the
+                        // destroyed-handle registry takes a clone at destroy
+                        // (no pointer dance, no ownership taken).
+                        self_weak: device.clone(),
                         lost_future: Mutex::new(None),
                         device_lost: atomic::AtomicBool::new(false),
                     }

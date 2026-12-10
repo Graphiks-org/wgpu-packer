@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use std::{
-    sync::{atomic, Arc},
+    sync::{atomic, Arc, Weak},
     thread,
 };
 use wgc::{
@@ -167,6 +167,11 @@ pub struct WGPUDeviceImpl {
     pub(crate) adapter: Arc<WGPUAdapterImpl>,
     pub(crate) queue: Arc<QueueId>,
     pub(crate) error_sink: ErrorSink,
+    /// Weak self reference (set at creation, cf. the sink's): the
+    /// destroyed-handle registry of the owning instance keeps tracking
+    /// entries without owning the handle — a raw destroy tracked there
+    /// never keeps a released device alive.
+    pub(crate) self_weak: Weak<WGPUDeviceImpl>,
     /// Loss future (wgpuDeviceGetLostFuture): created lazily on the
     /// first call, stable id afterwards, completed when the loss is reported
     /// via the error sink.
@@ -199,6 +204,13 @@ pub struct WGPUInstanceImpl {
     /// TimedWaitAny feature requested at creation: allows
     /// `wgpuInstanceWaitAny` with `timeoutNS > 0` on this instance.
     pub(crate) timed_wait_any: bool,
+    /// Handles destroyed through the raw C entry point
+    /// (`wgpuDeviceDestroy`, outside a binding wrapper), held weakly:
+    /// instance-level progression (ProcessEvents, WaitAny) maintains them
+    /// until the sink delivers their loss, then stops tracking. Entries
+    /// whose handle is gone (released) are dropped on sight — a released
+    /// device is never touched (cf. maintain_destroyed_devices).
+    pub(crate) destroyed_devices: Mutex<Vec<Weak<WGPUDeviceImpl>>>,
 }
 impl Drop for WGPUInstanceImpl {
     fn drop(&mut self) {

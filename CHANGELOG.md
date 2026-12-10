@@ -15,6 +15,6 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Fixed
 
-- The device-lost closure is registered at device creation, so a raw native device destroy now delivers the loss (reason + message, exactly once) at the next maintain instead of nothing.
+- A raw native device destroy now delivers the loss (reason + message, exactly once) at **instance-level** progression too (`wgpuInstanceProcessEvents`, `wgpuInstanceWaitAny`), not only at an explicit `wgpuDevicePoll`: destroyed handles are tracked by the shim (weak entries, dropped when the handle is released) and maintained during event processing, with the work capped at one non-blocking poll per tracked handle per call.
 - `wgpuAdapterRequestDevice` no longer panics on a `WGPUCompatibilityModeLimits` chain: the chain is rejected through the standard error path and the request callback settles with `WGPURequestDeviceStatus_Error` naming the chain and the four requested values.
 - TimedWaitAny gating of `timeout > 0` waits (shipped since the initial import) is pinned by binding-oracle tests: unknown instance features refuse at creation, a timed wait on a feature-less instance returns `WGPUWaitStatus_Error` without consuming, and mixed-sources waits (two devices' queues) refuse with the list untouched.
