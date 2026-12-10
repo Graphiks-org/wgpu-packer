@@ -6,7 +6,10 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Changed
 
-- `PACKER_VERSION` 0 → 1 for the v30.0.2.1 release train; no crate or header change (wgpu 30.0.2, same `webgpu.h` revision).
+- `PACKER_VERSION` 1 → 2 for the v30.0.2.2 release train; no crate or header change (wgpu 30.0.2, same `webgpu.h` revision).
+- The device-lost callback's device argument is now **borrowed**: the shim keeps the reference and releases it after the callback returns, matching `webgpu.h` callback-argument semantics (arguments carry no reference). Consumers must not release it; ignoring the argument is correct and leak-free (previously it transferred a +1 reference whose drop was the consumer's burden — leaking it pinned the hal device, fatal on D3D12/WARP under session load).
+- A destroyed-handles registry gives instance-level progression (`wgpuInstanceProcessEvents`/`WaitAny`) an explicit contract for maintaining raw-destroyed handles: the loss callback of a raw C-API destroy is delivered there, once, independent of wgpu-core's internal iteration order.
+- New loop oracles mirror a consumer's exact lifecycle (request → destroy → pump, callback ignoring the device argument): zero allocation delta per cycle, debug and release.
 
 ### Added
 
