@@ -1756,6 +1756,61 @@ fn pop_error_scope_empty_stack_returns_error_status() {
     }
 }
 
+/// The Internal error filter is a first-class scope filter (wgpu 31 reports
+/// internal errors as their own type): pushing one and popping it back
+/// succeeds — Success status, NoError type — with no call dropped.
+#[test]
+fn push_pop_internal_error_scope_succeeds() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let device = request_first_device(adapter);
+        assert!(!device.is_null());
+
+        static POP_STATUS: AtomicUsize = AtomicUsize::new(0);
+        static POP_TYPE: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_pop(
+            status: WGPUPopErrorScopeStatus,
+            typ: WGPUErrorType,
+            message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            POP_STATUS.store(status as usize, Ordering::SeqCst);
+            POP_TYPE.store(typ as usize, Ordering::SeqCst);
+            assert!(
+                message.data.is_null() || message.length == 0,
+                "no message when nothing was captured"
+            );
+        }
+        let mut cb = zeroed::<WGPUPopErrorScopeCallbackInfo>();
+        cb.mode = WGPUCallbackMode_AllowSpontaneous;
+        cb.callback = Some(on_pop);
+
+        POP_STATUS.store(usize::MAX, Ordering::SeqCst);
+        without_contained_panics(|| {
+            wgpu_packer::wgpuDevicePushErrorScope(device, WGPUErrorFilter_Internal);
+            let future = wgpu_packer::wgpuDevicePopErrorScope(device, cb);
+            assert_ne!(future.id, 0, "a real future");
+        });
+        assert_eq!(
+            POP_STATUS.load(Ordering::SeqCst),
+            WGPUPopErrorScopeStatus_Success as usize,
+            "an Internal scope pops successfully"
+        );
+        assert_eq!(POP_TYPE.load(Ordering::SeqCst), WGPUErrorType_NoError as usize);
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// WGPU_WHOLE_MAP_SIZE in MapAsync = map through
 /// the end of the buffer (webgpu.h), not a validation error.
 #[test]

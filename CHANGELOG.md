@@ -18,6 +18,15 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Added
 
+- `webgpu.h` capabilities of wgpu 31, wired without any header change:
+  - `WGPUFeatureName_CoreFeaturesAndLimits` and `WGPUFeatureName_TextureComponentSwizzle` are real features (reported by the adapter and the device when supported, requestable); `WGPUVertexFormat_Snorm10_10_10_2` is a valid vertex format.
+  - The chained `WGPUTextureComponentSwizzleDescriptor` is relayed to wgpu-core: an `Undefined` component keeps its own channel, and a non-identity swizzle needs the `TextureComponentSwizzle` feature (a validation error otherwise).
+  - `WGPUCompatibilityModeLimits` (the four per-stage storage limits) is honoured in both directions on `WGPULimits`, in any chain order with `WGPUNativeLimits`; `WGPUQueueDescriptor.defaultQueue.label` names the default queue.
+  - `WGPUTextureBindingViewDimension` is relayed to wgpu-core, which validates the layer count per dimension; `wgpuTextureGetTextureBindingViewDimension` reports the resolved value.
+  - Render bundle debug markers (`InsertDebugMarker`, `PushDebugGroup`, `PopDebugGroup`) are recorded, and their balance is validated at `Finish`.
+  - A vertex or index binding of size 0 is accepted on render passes and render bundle encoders.
+  - The WGSL language feature queries (`wgpuInstanceGetWGSLLanguageFeatures`, `wgpuInstanceHasWGSLLanguageFeature`, `wgpuSupportedWGSLLanguageFeaturesFreeMembers`) report the extensions naga implements.
+- The packer has no `unimplemented!()` stub left: `tests/test_unimplemented.py` now fails on any stub in `ffi/src`, and `packaging/GUIDE.md` §6 documents none.
 - Pull-request policy: Conventional Commits enforcement, PR template, allowed scopes and changelog checklist under `.github/`.
 - Android shared archives: `androidNativeArm64` and `androidNativeX64` now package a shared `libwgpu_packer.so` beside the static archives, with 16 KiB page-aligned LOAD segments; the CI packaging allowlist covers every shared-linkage target and a guard test pins that equality.
 

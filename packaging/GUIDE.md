@@ -167,16 +167,47 @@ All of them chain through `nextInChain` and live only in `wgpu.h`:
 - `WGPUDeviceExtras.tracePath` is now live (api trace capture): it costs
   ~2.6 MB of trace serialization in the static library.
 
+Standard webgpu.h capabilities wired from wgpu 31 (no header change):
+
+- `WGPUFeatureName_CoreFeaturesAndLimits` and
+  `WGPUFeatureName_TextureComponentSwizzle` are real features: reported
+  by the adapter and the device when supported, and requestable.
+- `WGPUTextureComponentSwizzleDescriptor` (chain on
+  `WGPUTextureViewDescriptor`) is relayed to wgpu-core. An `Undefined`
+  component keeps its own channel, so the header default is the
+  identity swizzle; any other swizzle needs the
+  `TextureComponentSwizzle` feature — a validation error otherwise.
+- `WGPUCompatibilityModeLimits` (the four per-stage storage limits)
+  chained on `WGPULimits` is honoured in both directions and in any
+  chain order with `WGPUNativeLimits`: filled by adapter/device
+  `GetLimits`, read from `requiredLimits` in `requestDevice`
+  (`WGPU_LIMIT_U32_UNDEFINED` leaves the adapter value).
+- `WGPUQueueDescriptor.defaultQueue.label` (in the device descriptor)
+  names the default queue.
+- `WGPUTextureBindingViewDimension` (chain on the texture descriptor)
+  is relayed to wgpu-core, which validates the layer count per
+  dimension; `wgpuTextureGetTextureBindingViewDimension` reports the
+  resolved value (the derivation rule when the chain is absent).
+- `WGPUVertexFormat_Snorm10_10_10_2` is a valid vertex format.
+- Render bundle debug markers (`wgpuRenderBundleEncoderInsertDebugMarker`,
+  `PushDebugGroup`, `PopDebugGroup`) are recorded and their balance is
+  validated at `Finish` (a pop without a push is a validation error).
+- A vertex or index binding of size 0 is valid on a render pass and on a
+  render bundle encoder: wgpu-core relocates it to the end of the
+  buffer.
+- `WGPUErrorFilter_Internal` / `WGPUErrorType_Internal`: internal
+  engine errors have their own filter and scope.
+- The WGSL language feature queries (`wgpuInstanceGetWGSLLanguageFeatures`,
+  `wgpuInstanceHasWGSLLanguageFeature`,
+  `wgpuSupportedWGSLLanguageFeaturesFreeMembers`) report the extensions
+  naga implements (five with the default `wgsl` feature).
+
 Documented limitations (not relayed by this packer yet, or no hook in
 wgpu-core/wgpu-types 31.0.1):
 
-- `WGPUTextureComponentSwizzleDescriptor` (standard chain) stays
-  unread: not relayed by this packer yet.
 - `WGPURequestAdapterOptions::featureLevel` is read and checked
   (`Force32` logs a warning) but wgpu-types has no feature-level field:
   Core and Compatibility are served by the same adapter query.
-- `WGPUQueueDescriptor.defaultQueue.label` is ignored: not relayed by
-  this packer yet.
 - `wgpuGenerateReport` zero-fills its output struct and logs once:
   wgpu-core 31 removed hub/registry reports — use
   `wgpuDeviceGetInternalCounters` and `wgpuDeviceGetAllocatorReport`.
@@ -231,13 +262,9 @@ wgpu-core/wgpu-types 31.0.1):
 ## 6. Unimplemented functions
 
 None in v31.0.1.0: every function declared in webgpu.h and wgpu.h is
-implemented, and no exported symbol raises `unimplemented!()`. The WGSL
-language feature queries report the extensions naga implements
-(five with the default `wgsl` feature), including the free-members call
-for the returned array.
-
-A stub coming back is caught twice: `tests/test_unimplemented.py` fails
-on any `unimplemented!()` body in `ffi/src`, and the header/symbol audit
+implemented, and no exported symbol raises `unimplemented!()`. A stub
+coming back is caught twice: `tests/test_unimplemented.py` fails on any
+`unimplemented!()` body in `ffi/src`, and the header/symbol audit
 (`scripts/checks.py`) reports the declared/exported difference.
 
 Note:
@@ -247,13 +274,6 @@ Note:
   labels remain those from creation.
 - Async pipeline creation is synchronous internally (§5); validation errors
   only go through the callback.
-- The texture binding view dimension is resolved on the packer side
-  (explicit chained value or derivation rule) — the wgpu 31 field is not
-  relayed by this packer yet.
-
-Any other function declared in webgpu.h/wgpu.h is implemented — including
-procedure resolution by name, buffer mapping state, instance features,
-device-side adapter info and instance futures/waits (§5).
 
 ## 7. Versioning
 
