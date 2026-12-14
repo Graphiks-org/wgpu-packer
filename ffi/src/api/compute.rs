@@ -3,7 +3,6 @@ use crate::utils::{
     make_slice, string_view_into_str,
 };
 
-use crate::error::*;
 use crate::native;
 use crate::objects::*;
 
@@ -24,20 +23,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderDispatchWorkgroups(
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_dispatch_workgroups(
-            encoder,
-            workgroup_count_x,
-            workgroup_count_y,
-            workgroup_count_z,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderDispatchWorkgroups",
-            ),
-        }
+        encoder.dispatch_workgroups(workgroup_count_x, workgroup_count_y, workgroup_count_z);
         },
     )
 }
@@ -54,26 +40,14 @@ pub unsafe extern "C" fn wgpuComputePassEncoderDispatchWorkgroupsIndirect(
         || {
 
         let pass = pass.as_ref().expect("invalid compute pass");
-        let indirect_buffer_id = indirect_buffer
+        let indirect_buffer = indirect_buffer
             .as_ref()
             .expect("invalid indirect buffer")
-            .id;
-
+            .inner
+            .clone();
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_dispatch_workgroups_indirect(
-            encoder,
-            indirect_buffer_id,
-            indirect_offset,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderDispatchWorkgroupsIndirect",
-            ),
-        }
+        encoder.dispatch_workgroups_indirect(indirect_buffer, indirect_offset);
         },
     )
 }
@@ -88,10 +62,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderEnd(pass: native::WGPUComputePass
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_end(encoder) {
-            Ok(()) => (),
-            Err(cause) => handle_error(&pass.error_sink, cause, None, "wgpuComputePassEncoderEnd"),
-        }
+        encoder.end();
         },
     )
 }
@@ -109,19 +80,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderInsertDebugMarker(
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_insert_debug_marker(
-            encoder,
-            string_view_into_str(marker_label).unwrap_or(""),
-            0,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderInsertDebugMarker",
-            ),
-        }
+        encoder.insert_debug_marker(string_view_into_str(marker_label).unwrap_or(""), 0);
         },
     )
 }
@@ -136,15 +95,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderPopDebugGroup(pass: native::WGPUC
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_pop_debug_group(encoder) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderPopDebugGroup",
-            ),
-        }
+        encoder.pop_debug_group();
         },
     )
 }
@@ -162,19 +113,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderPushDebugGroup(
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_push_debug_group(
-            encoder,
-            string_view_into_str(group_label).unwrap_or(""),
-            0,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderPushDebugGroup",
-            ),
-        }
+        encoder.push_debug_group(string_view_into_str(group_label).unwrap_or(""), 0);
         },
     )
 }
@@ -193,23 +132,14 @@ pub unsafe extern "C" fn wgpuComputePassEncoderSetBindGroup(
         || {
 
         let pass = pass.as_ref().expect("invalid compute pass");
-        let bind_group_id = bind_group.as_ref().map(|bg| bg.id);
+        let bind_group = bind_group.as_ref().map(|bg| bg.inner.clone());
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_set_bind_group(
-            encoder,
+        encoder.set_bind_group(
             group_index,
-            bind_group_id,
+            bind_group,
             make_slice(dynamic_offsets, dynamic_offset_count),
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderSetBindGroup",
-            ),
-        }
+        );
         },
     )
 }
@@ -225,24 +155,14 @@ pub unsafe extern "C" fn wgpuComputePassEncoderSetPipeline(
         || {
 
         let pass = pass.as_ref().expect("invalid compute pass");
-        let compute_pipeline_id = compute_pipeline
+        let compute_pipeline = compute_pipeline
             .as_ref()
             .expect("invalid compute pipeline")
-            .id;
+            .inner
+            .clone();
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass
-            .context
-            .compute_pass_set_pipeline(encoder, compute_pipeline_id)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderSetPipeline",
-            ),
-        }
+        encoder.set_pipeline(compute_pipeline);
         },
     )
 }
@@ -294,25 +214,14 @@ pub unsafe extern "C" fn wgpuComputePipelineGetBindGroupLayout(
         std::ptr::null(),
         || {
 
-        let (pipeline_id, context, error_sink) = {
-            let pipeline = pipeline.as_ref().expect("invalid pipeline");
-            (pipeline.id, &pipeline.context, &pipeline.error_sink)
-        };
+        let pipeline = pipeline.as_ref().expect("invalid pipeline");
 
-        let (bind_group_layout_id, error) =
-            context.compute_pipeline_get_bind_group_layout(pipeline_id, group_index, None);
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                None,
-                "wgpuComputePipelineGetBindGroupLayout",
-            );
-        }
+        // An out-of-range index is reported by wgpu-core to the device error
+        // bridge; the returned layout is then an invalid placeholder.
+        let bind_group_layout = pipeline.inner.get_bind_group_layout(group_index);
 
         Arc::into_raw(Arc::new(WGPUBindGroupLayoutImpl {
-            context: context.clone(),
-            id: bind_group_layout_id,
+            inner: bind_group_layout,
         }))
         },
     )
@@ -358,18 +267,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderSetImmediates(
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass
-            .context
-            .compute_pass_set_immediates(encoder, offset, make_slice(data, size as usize))
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderSetImmediates",
-            ),
-        }
+        encoder.set_immediates(offset, make_slice(data, size as usize));
         },
     )
 }
@@ -386,22 +284,10 @@ pub unsafe extern "C" fn wgpuComputePassEncoderBeginPipelineStatisticsQuery(
         || {
 
         let pass = pass.as_ref().expect("invalid compute pass");
-        let query_set_id = query_set.as_ref().expect("invalid query set").id;
+        let query_set = query_set.as_ref().expect("invalid query set").inner.clone();
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass.context.compute_pass_begin_pipeline_statistics_query(
-            encoder,
-            query_set_id,
-            query_index,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderBeginPipelineStatisticsQuery",
-            ),
-        }
+        encoder.begin_pipeline_statistics_query(query_set, query_index);
         },
     )
 }
@@ -418,18 +304,7 @@ pub unsafe extern "C" fn wgpuComputePassEncoderEndPipelineStatisticsQuery(
         let pass = pass.as_ref().expect("invalid compute pass");
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass
-            .context
-            .compute_pass_end_pipeline_statistics_query(encoder)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderEndPipelineStatisticsQuery",
-            ),
-        }
+        encoder.end_pipeline_statistics_query();
         },
     )
 }
@@ -446,21 +321,10 @@ pub unsafe extern "C" fn wgpuComputePassEncoderWriteTimestamp(
         || {
 
         let pass = pass.as_ref().expect("invalid compute pass");
-        let query_set_id = query_set.as_ref().expect("invalid query set").id;
+        let query_set = query_set.as_ref().expect("invalid query set").inner.clone();
         let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass
-            .context
-            .compute_pass_write_timestamp(encoder, query_set_id, query_index)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuComputePassEncoderWriteTimestamp",
-            ),
-        }
+        encoder.write_timestamp(query_set, query_index);
         },
     )
 }

@@ -1,13 +1,9 @@
 use smallvec::SmallVec;
-use std::{
-    num::NonZeroU64,
-    sync::{atomic::Ordering, Arc},
-};
+use std::sync::{atomic::Ordering, Arc};
 use crate::utils::{
     make_slice,
     string_view_into_label, string_view_into_str,
 };
-use wgc::command::bundle_ffi;
 
 use crate::conv;
 use crate::error::*;
@@ -16,7 +12,7 @@ use crate::objects::*;
 
 /// Counts a draw call of the pass against its `maxDrawCount` (C contract) and
 /// delivers the WebGPU validation error when the cap is exceeded —
-/// wgpu-core 30 no longer has this field, the packer carries the semantics: each
+/// wgpu-core has no such field, the packer carries the semantics: each
 /// `draw*` beyond the cap is rejected (encoding continues, like a wgc
 /// encoding validation) and the error joins the current error scope.
 fn check_draw_count(pass: &WGPURenderPassEncoderImpl, operation: &'static str) {
@@ -50,6 +46,28 @@ impl std::fmt::Display for MaxDrawCountExceeded {
     }
 }
 impl std::error::Error for MaxDrawCountExceeded {}
+
+/// webgpu.h: a size of 0 is invalid, `WGPU_WHOLE_SIZE` means "up to the end"
+/// (wgpu-core: None).
+fn map_binding_size(size: u64) -> Option<u64> {
+    match size {
+        0 => panic!("invalid size"),
+        conv::WGPU_WHOLE_SIZE => None,
+        _ => Some(size),
+    }
+}
+
+/// The live wgpu-core bundle encoder behind a C handle (the handle owns it
+/// until `wgpuRenderBundleEncoderFinish` takes it).
+unsafe fn bundle_encoder(
+    bundle: &WGPURenderBundleEncoderImpl,
+) -> &mut wgc::command::RenderBundleEncoder {
+    let slot = bundle.encoder.as_mut().expect("invalid render bundle");
+    slot.as_mut()
+        .expect("the render bundle encoder was already finished")
+        .as_mut()
+        .expect("the render bundle encoder was already finished")
+}
 
 // RenderBundle methods
 
@@ -94,17 +112,7 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderDraw(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_draw(
-            encoder,
-            vertex_count,
-            instance_count,
-            first_vertex,
-            first_instance,
-        );
+        bundle_encoder(bundle).draw(vertex_count, instance_count, first_vertex, first_instance);
         },
     )
 }
@@ -124,12 +132,7 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderDrawIndexed(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_draw_indexed(
-            encoder,
+        bundle_encoder(bundle).draw_indexed(
             index_count,
             instance_count,
             first_index,
@@ -152,19 +155,12 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderDrawIndexedIndirect(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let indirect_buffer_id = indirect_buffer
+        let indirect_buffer = indirect_buffer
             .as_ref()
             .expect("invalid indirect buffer")
-            .id;
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_draw_indexed_indirect(
-            encoder,
-            indirect_buffer_id,
-            indirect_offset,
-        );
+            .inner
+            .clone();
+        bundle_encoder(bundle).draw_indexed_indirect(indirect_buffer, indirect_offset);
         },
     )
 }
@@ -181,15 +177,12 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderDrawIndirect(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let indirect_buffer_id = indirect_buffer
+        let indirect_buffer = indirect_buffer
             .as_ref()
             .expect("invalid indirect buffer")
-            .id;
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_draw_indirect(encoder, indirect_buffer_id, indirect_offset);
+            .inner
+            .clone();
+        bundle_encoder(bundle).draw_indirect(indirect_buffer, indirect_offset);
         },
     )
 }
@@ -205,10 +198,9 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderFinish(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let context = &bundle.context;
         let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
         let encoder = encoder.take().expect("invalid render bundle");
-        let mut encoder = Box::from_raw(encoder);
+        let mut encoder = unsafe { Box::from_raw(encoder) };
 
         let desc = match descriptor {
             Some(descriptor) => wgt::RenderBundleDescriptor {
@@ -217,25 +209,15 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderFinish(
             None => wgt::RenderBundleDescriptor::default(),
         };
 
-        let (render_bundle_id, error) = context.render_bundle_encoder_finish(&mut *encoder, &desc, None);
-        if let Some(cause) = error {
-            // WebGPU semantics: content validation of a render bundle is
-            // a record-time error, delivered to the sink (current error scope or
-            // uncaptured error handler) — never fatal. wgc assigns an id
-            // `Fallible::Invalid`: finish returns a valid handle for invalid
-            // content, and a later execution (executeBundles) will report
-            // the error normally.
-            handle_error(
-                &bundle.error_sink,
-                cause,
-                None,
-                "wgpuRenderBundleEncoderFinish",
-            );
-        }
+        // WebGPU semantics: content validation of a render bundle is a
+        // record-time error, delivered by wgpu-core to the device error
+        // bridge (current error scope or uncaptured error handler) — never
+        // fatal. finish returns a valid handle for invalid content, and a
+        // later execution (executeBundles) will report the error normally.
+        let render_bundle = encoder.finish(&desc);
 
         Arc::into_raw(Arc::new(WGPURenderBundleImpl {
-            context: context.clone(),
-            id: render_bundle_id,
+            inner: render_bundle,
         }))
         },
     )
@@ -251,15 +233,7 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderInsertDebugMarker(
         (),
         || {
 
-        // These functions are not implemented in wgpu-core, and the API is incompatible with the new WGPUStringView.
-        // Commenting out until it's actually implemented.
-
-        // let bundle = bundle.as_ref().expect("invalid render bundle");
-        // let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        // let encoder = encoder.expect("invalid render bundle");
-        // let encoder = encoder.as_mut().unwrap();
-
-        // bundle_ffi::wgpu_render_bundle_insert_debug_marker(encoder, marker_label);
+        // Not relayed to wgpu-core yet: the marker is accepted and ignored.
         },
     )
 }
@@ -273,15 +247,7 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderPopDebugGroup(
         (),
         || {
 
-        // These functions are not implemented in wgpu-core, and the API is incompatible with the new WGPUStringView.
-        // Commenting out until it's actually implemented.
-
-        // let bundle = bundle.as_ref().expect("invalid render bundle");
-        // let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        // let encoder = encoder.expect("invalid render bundle");
-        // let encoder = encoder.as_mut().unwrap();
-
-        // bundle_ffi::wgpu_render_bundle_pop_debug_group(encoder);
+        // Not relayed to wgpu-core yet: accepted and ignored.
         },
     )
 }
@@ -296,15 +262,7 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderPushDebugGroup(
         (),
         || {
 
-        // These functions are not implemented in wgpu-core, and the API is incompatible with the new WGPUStringView.
-        // Commenting out until it's actually implemented.
-
-        // let bundle = bundle.as_ref().expect("invalid render bundle");
-        // let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        // let encoder = encoder.expect("invalid render bundle");
-        // let encoder = encoder.as_mut().unwrap();
-
-        // bundle_ffi::wgpu_render_bundle_push_debug_group(encoder, group_label);
+        // Not relayed to wgpu-core yet: accepted and ignored.
         },
     )
 }
@@ -323,17 +281,11 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderSetBindGroup(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let bind_group_id = group.as_ref().map(|bg| bg.id);
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_set_bind_group(
-            encoder,
+        let bind_group = group.as_ref().map(|bg| bg.inner.clone());
+        bundle_encoder(bundle).set_bind_group(
             group_index,
-            bind_group_id,
-            dynamic_offsets,
-            dynamic_offset_count,
+            bind_group,
+            make_slice(dynamic_offsets, dynamic_offset_count),
         );
         },
     )
@@ -353,21 +305,12 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderSetIndexBuffer(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let buffer_id = buffer.as_ref().expect("invalid buffer").id;
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_set_index_buffer(
-            encoder,
-            buffer_id,
+        let buffer = buffer.as_ref().expect("invalid buffer").inner.clone();
+        bundle_encoder(bundle).set_index_buffer(
+            buffer,
             conv::map_index_format(format).expect("invalid index format"),
             offset,
-            match size {
-                0 => panic!("invalid size"),
-                conv::WGPU_WHOLE_SIZE => None,
-                _ => Some(NonZeroU64::new_unchecked(size)),
-            },
+            map_binding_size(size),
         );
         },
     )
@@ -384,12 +327,8 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderSetPipeline(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let pipeline_id = pipeline.as_ref().expect("invalid render pipeline").id;
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_set_pipeline(encoder, pipeline_id);
+        let pipeline = pipeline.as_ref().expect("invalid render pipeline").inner.clone();
+        bundle_encoder(bundle).set_pipeline(pipeline);
         },
     )
 }
@@ -408,22 +347,8 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderSetVertexBuffer(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let buffer_id = buffer.as_ref().map(|buffer| buffer.id);
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_set_vertex_buffer(
-            encoder,
-            slot,
-            buffer_id,
-            offset,
-            match size {
-                0 => panic!("invalid size"),
-                conv::WGPU_WHOLE_SIZE => None,
-                _ => Some(NonZeroU64::new_unchecked(size)),
-            },
-        );
+        let buffer = buffer.as_ref().map(|buffer| buffer.inner.clone());
+        bundle_encoder(bundle).set_vertex_buffer(slot, buffer, offset, map_binding_size(size));
         },
     )
 }
@@ -463,6 +388,22 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderRelease(
     )
 }
 
+/// The live wgpu-core render pass behind a C handle.
+unsafe fn pass_encoder(
+    pass: &WGPURenderPassEncoderImpl,
+) -> &mut wgc::command::RenderPass {
+    pass.encoder.as_mut().expect("invalid render pass encoder")
+}
+
+/// Resolves a C buffer handle to its wgpu object (None for a NULL handle).
+unsafe fn buffer_inner(buffer: native::WGPUBuffer) -> Option<Arc<wgc::resource::Buffer>> {
+    buffer.as_ref().map(|buffer| buffer.inner.clone())
+}
+
+unsafe fn required_buffer(buffer: native::WGPUBuffer, what: &'static str) -> Arc<wgc::resource::Buffer> {
+    buffer.as_ref().expect(what).inner.clone()
+}
+
 // RenderPassEncoder methods
 
 #[no_mangle]
@@ -476,20 +417,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderBeginOcclusionQuery(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_begin_occlusion_query(encoder, query_index)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderBeginOcclusionQuery",
-            ),
-        }
+        pass_encoder(pass).begin_occlusion_query(query_index);
         },
     )
 }
@@ -508,22 +436,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderDraw(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
         check_draw_count(pass, "wgpuRenderPassEncoderDraw");
-        match pass
-            .context
-            .render_pass_draw(
-                encoder,
-                vertex_count,
-                instance_count,
-                first_vertex,
-                first_instance,
-            )
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(&pass.error_sink, cause, None, "wgpuRenderPassEncoderDraw"),
-        }
+        pass_encoder(pass).draw(vertex_count, instance_count, first_vertex, first_instance);
         },
     )
 }
@@ -543,25 +457,14 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderDrawIndexed(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
         check_draw_count(pass, "wgpuRenderPassEncoderDrawIndexed");
-        match pass.context.render_pass_draw_indexed(
-            encoder,
+        pass_encoder(pass).draw_indexed(
             index_count,
             instance_count,
             first_index,
             base_vertex,
             first_instance,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderDrawIndexed",
-            ),
-        }
+        );
         },
     )
 }
@@ -578,26 +481,10 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderDrawIndexedIndirect(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let indirect_buffer_id = indirect_buffer
-            .as_ref()
-            .expect("invalid indirect buffer")
-            .id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
+        let indirect_buffer =
+            required_buffer(indirect_buffer, "invalid indirect buffer");
         check_draw_count(pass, "wgpuRenderPassEncoderDrawIndexedIndirect");
-        match pass.context.render_pass_draw_indexed_indirect(
-            encoder,
-            indirect_buffer_id,
-            indirect_offset,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderDrawIndexedIndirect",
-            ),
-        }
+        pass_encoder(pass).draw_indexed_indirect(indirect_buffer, indirect_offset);
         },
     )
 }
@@ -614,25 +501,10 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderDrawIndirect(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let indirect_buffer_id = indirect_buffer
-            .as_ref()
-            .expect("invalid indirect buffer")
-            .id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
+        let indirect_buffer =
+            required_buffer(indirect_buffer, "invalid indirect buffer");
         check_draw_count(pass, "wgpuRenderPassEncoderDrawIndirect");
-        match pass
-            .context
-            .render_pass_draw_indirect(encoder, indirect_buffer_id, indirect_offset)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderDrawIndirect",
-            ),
-        }
+        pass_encoder(pass).draw_indirect(indirect_buffer, indirect_offset);
         },
     )
 }
@@ -645,12 +517,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderEnd(pass: native::WGPURenderPassEn
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_end(encoder) {
-            Ok(()) => (),
-            Err(cause) => handle_error(&pass.error_sink, cause, None, "wgpuRenderPassEncoderEnd"),
-        }
+        pass_encoder(pass).end();
         },
     )
 }
@@ -665,17 +532,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderEndOcclusionQuery(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_end_occlusion_query(encoder) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderEndOcclusionQuery",
-            ),
-        }
+        pass_encoder(pass).end_occlusion_query();
         },
     )
 }
@@ -692,24 +549,12 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderExecuteBundles(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let bundle_ids = make_slice(bundles, bundle_count)
+        let bundle_inners = make_slice(bundles, bundle_count)
             .iter()
-            .map(|v| v.as_ref().expect("invalid render bundle").id)
+            .map(|v| v.as_ref().expect("invalid render bundle").inner.clone())
             .collect::<SmallVec<[_; 4]>>();
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
 
-        match pass
-            .context
-            .render_pass_execute_bundles(encoder, &bundle_ids)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderExecuteBundles",
-            ),
-        }
+        pass_encoder(pass).execute_bundles(&bundle_inners);
         },
     )
 }
@@ -725,21 +570,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderInsertDebugMarker(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_insert_debug_marker(
-            encoder,
-            string_view_into_str(marker_label).unwrap_or(""),
-            0,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderInsertDebugMarker",
-            ),
-        }
+        pass_encoder(pass).insert_debug_marker(string_view_into_str(marker_label).unwrap_or(""), 0);
         },
     )
 }
@@ -752,17 +583,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderPopDebugGroup(pass: native::WGPURe
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_pop_debug_group(encoder) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderPopDebugGroup",
-            ),
-        }
+        pass_encoder(pass).pop_debug_group();
         },
     )
 }
@@ -778,21 +599,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderPushDebugGroup(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_push_debug_group(
-            encoder,
-            string_view_into_str(group_label).unwrap_or(""),
-            0,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderPushDebugGroup",
-            ),
-        }
+        pass_encoder(pass).push_debug_group(string_view_into_str(group_label).unwrap_or(""), 0);
         },
     )
 }
@@ -811,23 +618,12 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetBindGroup(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let bind_group_id = bind_group.as_ref().map(|bg| bg.id);
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_set_bind_group(
-            encoder,
+        let bind_group = bind_group.as_ref().map(|bg| bg.inner.clone());
+        pass_encoder(pass).set_bind_group(
             group_index,
-            bind_group_id,
+            bind_group,
             make_slice(dynamic_offsets, dynamic_offset_count),
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetBindGroup",
-            ),
-        }
+        );
         },
     )
 }
@@ -843,20 +639,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetBlendConstant(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_set_blend_constant(encoder, conv::map_color(color.expect("invalid color")))
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetBlendConstant",
-            ),
-        }
+        pass_encoder(pass).set_blend_constant(conv::map_color(color.expect("invalid color")));
         },
     )
 }
@@ -875,28 +658,13 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetIndexBuffer(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let buffer_id = buffer.as_ref().expect("invalid buffer").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_set_index_buffer(
-            encoder,
-            buffer_id,
+        let buffer = required_buffer(buffer, "invalid buffer");
+        pass_encoder(pass).set_index_buffer(
+            buffer,
             conv::map_index_format(index_format).expect("invalid index format"),
             offset,
-            match size {
-                0 => panic!("invalid size"),
-                conv::WGPU_WHOLE_SIZE => None,
-                _ => Some(NonZeroU64::new_unchecked(size)),
-            },
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetIndexBuffer",
-            ),
-        }
+            map_binding_size(size),
+        );
         },
     )
 }
@@ -912,24 +680,12 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetPipeline(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let render_pipeline_id = render_pipeline
+        let render_pipeline = render_pipeline
             .as_ref()
             .expect("invalid render pipeline")
-            .id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_set_pipeline(encoder, render_pipeline_id)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetPipeline",
-            ),
-        }
+            .inner
+            .clone();
+        pass_encoder(pass).set_pipeline(render_pipeline);
         },
     )
 }
@@ -948,20 +704,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetScissorRect(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_set_scissor_rect(encoder, x, y, width, height)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetScissorRect",
-            ),
-        }
+        pass_encoder(pass).set_scissor_rect(x, y, width, height);
         },
     )
 }
@@ -977,20 +720,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetStencilReference(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_set_stencil_reference(encoder, reference)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetStencilReference",
-            ),
-        }
+        pass_encoder(pass).set_stencil_reference(reference);
         },
     )
 }
@@ -1009,28 +739,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetVertexBuffer(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let buffer_id = buffer.as_ref().map(|buffer| buffer.id);
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_set_vertex_buffer(
-            encoder,
-            slot,
-            buffer_id,
-            offset,
-            match size {
-                0 => panic!("invalid size"),
-                conv::WGPU_WHOLE_SIZE => None,
-                _ => Some(NonZeroU64::new_unchecked(size)),
-            },
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetVertexBuffer",
-            ),
-        }
+        let buffer = buffer_inner(buffer);
+        pass_encoder(pass).set_vertex_buffer(slot, buffer, offset, map_binding_size(size));
         },
     )
 }
@@ -1051,20 +761,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetViewport(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_set_viewport(encoder, x, y, width, height, min_depth, max_depth)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetViewport",
-            ),
-        }
+        pass_encoder(pass).set_viewport(x, y, width, height, min_depth, max_depth);
         },
     )
 }
@@ -1116,28 +813,14 @@ pub unsafe extern "C" fn wgpuRenderPipelineGetBindGroupLayout(
         std::ptr::null(),
         || {
 
-        let (render_pipeline_id, context, error_sink) = {
-            let render_pipeline = render_pipeline.as_ref().expect("invalid render pipeline");
-            (
-                render_pipeline.id,
-                &render_pipeline.context,
-                &render_pipeline.error_sink,
-            )
-        };
-        let (bind_group_layout_id, error) =
-            context.render_pipeline_get_bind_group_layout(render_pipeline_id, group_index, None);
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                None,
-                "wgpuRenderPipelineGetBindGroupLayout",
-            );
-        }
+        let render_pipeline = render_pipeline.as_ref().expect("invalid render pipeline");
+
+        // An out-of-range index is reported by wgpu-core to the device error
+        // bridge; the returned layout is then an invalid placeholder.
+        let bind_group_layout = render_pipeline.inner.get_bind_group_layout(group_index);
 
         Arc::into_raw(Arc::new(WGPUBindGroupLayoutImpl {
-            context: context.clone(),
-            id: bind_group_layout_id,
+            inner: bind_group_layout,
         }))
         },
     )
@@ -1181,20 +864,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderSetImmediates(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_set_immediates(encoder, offset, make_slice(data, size as usize))
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderSetImmediates",
-            ),
-        }
+        pass_encoder(pass).set_immediates(offset, make_slice(data, size as usize));
         },
     )
 }
@@ -1212,11 +882,7 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderSetImmediates(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.expect("invalid render bundle");
-        let encoder = encoder.as_mut().unwrap();
-
-        bundle_ffi::wgpu_render_bundle_set_immediates(encoder, offset, size, data);
+        bundle_encoder(bundle).set_immediates(offset, make_slice(data, size as usize));
         },
     )
 }
@@ -1234,21 +900,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderMultiDrawIndirect(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let buffer_id = buffer.as_ref().expect("invalid buffer").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_multi_draw_indirect(encoder, buffer_id, offset, count)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderMultiDrawIndirect",
-            ),
-        }
+        let buffer = required_buffer(buffer, "invalid buffer");
+        pass_encoder(pass).multi_draw_indirect(buffer, offset, count);
         },
     )
 }
@@ -1266,21 +919,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderMultiDrawIndexedIndirect(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let buffer_id = buffer.as_ref().expect("invalid buffer").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_multi_draw_indexed_indirect(encoder, buffer_id, offset, count)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderMultiDrawIndexedIndirect",
-            ),
-        }
+        let buffer = required_buffer(buffer, "invalid buffer");
+        pass_encoder(pass).multi_draw_indexed_indirect(buffer, offset, count);
         },
     )
 }
@@ -1300,26 +940,15 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderMultiDrawIndirectCount(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let buffer_id = buffer.as_ref().expect("invalid buffer").id;
-        let count_buffer_id = count_buffer.as_ref().expect("invalid count buffer").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_multi_draw_indirect_count(
-            encoder,
-            buffer_id,
+        let buffer = required_buffer(buffer, "invalid buffer");
+        let count_buffer = required_buffer(count_buffer, "invalid count buffer");
+        pass_encoder(pass).multi_draw_indirect_count(
+            buffer,
             offset,
-            count_buffer_id,
+            count_buffer,
             count_buffer_offset,
             max_count,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderMultiDrawIndirectCount",
-            ),
-        }
+        );
         },
     )
 }
@@ -1339,26 +968,15 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderMultiDrawIndexedIndirectCount(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let buffer_id = buffer.as_ref().expect("invalid buffer").id;
-        let count_buffer_id = count_buffer.as_ref().expect("invalid count buffer").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_multi_draw_indexed_indirect_count(
-            encoder,
-            buffer_id,
+        let buffer = required_buffer(buffer, "invalid buffer");
+        let count_buffer = required_buffer(count_buffer, "invalid count buffer");
+        pass_encoder(pass).multi_draw_indexed_indirect_count(
+            buffer,
             offset,
-            count_buffer_id,
+            count_buffer,
             count_buffer_offset,
             max_count,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderMultiDrawIndexedIndirectCount",
-            ),
-        }
+        );
         },
     )
 }
@@ -1375,22 +993,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderBeginPipelineStatisticsQuery(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let query_set_id = query_set.as_ref().expect("invalid query set").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass.context.render_pass_begin_pipeline_statistics_query(
-            encoder,
-            query_set_id,
-            query_index,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderBeginPipelineStatisticsQuery",
-            ),
-        }
+        let query_set = query_set.as_ref().expect("invalid query set").inner.clone();
+        pass_encoder(pass).begin_pipeline_statistics_query(query_set, query_index);
         },
     )
 }
@@ -1405,20 +1009,7 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderEndPipelineStatisticsQuery(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_end_pipeline_statistics_query(encoder)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderEndPipelineStatisticsQuery",
-            ),
-        }
+        pass_encoder(pass).end_pipeline_statistics_query();
         },
     )
 }
@@ -1435,21 +1026,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderWriteTimestamp(
         || {
 
         let pass = pass.as_ref().expect("invalid render pass");
-        let query_set_id = query_set.as_ref().expect("invalid query set").id;
-        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
-
-        match pass
-            .context
-            .render_pass_write_timestamp(encoder, query_set_id, query_index)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderWriteTimestamp",
-            ),
-        }
+        let query_set = query_set.as_ref().expect("invalid query set").inner.clone();
+        pass_encoder(pass).write_timestamp(query_set, query_index);
         },
     )
 }
@@ -1463,21 +1041,8 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderDrawMeshTasks(
 ) {
     crate::ffi_utils::contain_entry("wgpuRenderPassEncoderDrawMeshTasks", (), || {
         let pass = pass.as_ref().expect("invalid render pass");
-        let encoder = pass.encoder.as_mut().expect("invalid render pass encoder");
-
         check_draw_count(pass, "wgpuRenderPassEncoderDrawMeshTasks");
-        match pass
-            .context
-            .render_pass_draw_mesh_tasks(encoder, group_count_x, group_count_y, group_count_z)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderDrawMeshTasks",
-            ),
-        }
+        pass_encoder(pass).draw_mesh_tasks(group_count_x, group_count_y, group_count_z);
     })
 }
 
@@ -1492,25 +1057,10 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderDrawMeshTasksIndirect(
         (),
         || {
         let pass = pass.as_ref().expect("invalid render pass");
-        let indirect_buffer_id = indirect_buffer
-            .as_ref()
-            .expect("invalid indirect buffer")
-            .id;
-        let encoder = pass.encoder.as_mut().expect("invalid render pass encoder");
-
+        let indirect_buffer =
+            required_buffer(indirect_buffer, "invalid indirect buffer");
         check_draw_count(pass, "wgpuRenderPassEncoderDrawMeshTasksIndirect");
-        match pass
-            .context
-            .render_pass_draw_mesh_tasks_indirect(encoder, indirect_buffer_id, indirect_offset)
-        {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderDrawMeshTasksIndirect",
-            ),
-        }
+        pass_encoder(pass).draw_mesh_tasks_indirect(indirect_buffer, indirect_offset);
         },
     )
 }
@@ -1527,27 +1077,14 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderMultiDrawMeshTasksIndirect(
         (),
         || {
         let pass = pass.as_ref().expect("invalid render pass");
-        let indirect_buffer_id = indirect_buffer
-            .as_ref()
-            .expect("invalid indirect buffer")
-            .id;
-        let encoder = pass.encoder.as_mut().expect("invalid render pass encoder");
-
+        let indirect_buffer =
+            required_buffer(indirect_buffer, "invalid indirect buffer");
         check_draw_count(pass, "wgpuRenderPassEncoderMultiDrawMeshTasksIndirect");
-        match pass.context.render_pass_multi_draw_mesh_tasks_indirect(
-            encoder,
-            indirect_buffer_id,
+        pass_encoder(pass).multi_draw_mesh_tasks_indirect(
+            indirect_buffer,
             indirect_offset,
             max_count,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderMultiDrawMeshTasksIndirect",
-            ),
-        }
+        );
         },
     )
 }
@@ -1566,30 +1103,17 @@ pub unsafe extern "C" fn wgpuRenderPassEncoderMultiDrawMeshTasksIndirectCount(
         (),
         || {
         let pass = pass.as_ref().expect("invalid render pass");
-        let indirect_buffer_id = indirect_buffer
-            .as_ref()
-            .expect("invalid indirect buffer")
-            .id;
-        let count_buffer_id = count_buffer.as_ref().expect("invalid count buffer").id;
-        let encoder = pass.encoder.as_mut().expect("invalid render pass encoder");
-
+        let indirect_buffer =
+            required_buffer(indirect_buffer, "invalid indirect buffer");
+        let count_buffer = required_buffer(count_buffer, "invalid count buffer");
         check_draw_count(pass, "wgpuRenderPassEncoderMultiDrawMeshTasksIndirectCount");
-        match pass.context.render_pass_multi_draw_mesh_tasks_indirect_count(
-            encoder,
-            indirect_buffer_id,
+        pass_encoder(pass).multi_draw_mesh_tasks_indirect_count(
+            indirect_buffer,
             indirect_offset,
-            count_buffer_id,
+            count_buffer,
             count_buffer_offset,
             max_count,
-        ) {
-            Ok(()) => (),
-            Err(cause) => handle_error(
-                &pass.error_sink,
-                cause,
-                None,
-                "wgpuRenderPassEncoderMultiDrawMeshTasksIndirectCount",
-            ),
-        }
+        );
         },
     )
 }
