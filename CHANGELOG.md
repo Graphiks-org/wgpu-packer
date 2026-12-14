@@ -6,6 +6,7 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Changed
 
+- `WGPUFeatureName_CoreFeaturesAndLimits` is reported only by the adapters that support it (wgpu 31 parity), instead of unconditionally: a device request naming it is refused on an adapter that does not report it.
 - Upgraded `wgpu-core`, `wgpu-types`, `wgpu-hal` and `naga` from `30.0.2` to `31.0.1` (pulling in `wgpu-sync 31.0.1`); reset `PACKER_VERSION` to `0` (`31.0.1.0`, `0x1F000100`). Rust toolchain stays at `1.93.0`, headers stay at the same `webgpu.h` revision.
 - Upstream `wgpu 31` behavioural changes carried through: Metal surfaces advertise `CompositeAlphaMode::PreMultiplied` instead of `PostMultiplied` (a surface configured with `Unpremultiplied` is now a validation error on macOS); shader creation errors report their diagnostics through `wgpuShaderModuleGetCompilationInfo` directly from `wgpu-core`.
 - Ported the FFI shim (`ffi/src/`) from the removed `Global`/`Hub`/`Id` registry to `wgpu-core 31`'s direct `Arc`-based object API: each C handle owns its `wgpu-core` object directly, engine errors flow through a single `on_uncaptured_error` bridge into the packer's device-wide error sink (supporting `WGPUErrorFilter_Internal` / `WGPUErrorType_Internal` and never reaching `wgpu-core`'s panicking default handler), and `wgpuBufferGetMappedRange` / `GetConstMappedRange` release `wgpu-core`'s `BufferMapping` read guard before returning so concurrent `unmap`/`destroy`/`poll` calls never deadlock.
@@ -19,10 +20,10 @@ All notable changes to wgpu-packer are documented in this file.
 ### Added
 
 - `webgpu.h` capabilities of wgpu 31, wired without any header change:
-  - `WGPUFeatureName_CoreFeaturesAndLimits` and `WGPUFeatureName_TextureComponentSwizzle` are real features (reported by the adapter and the device when supported, requestable); `WGPUVertexFormat_Snorm10_10_10_2` is a valid vertex format.
+  - `WGPUFeatureName_TextureComponentSwizzle` is a real feature (reported by the adapter and the device when supported, requestable); `WGPUVertexFormat_Snorm10_10_10_2` is a valid vertex format.
   - The chained `WGPUTextureComponentSwizzleDescriptor` is relayed to wgpu-core: an `Undefined` component keeps its own channel, and a non-identity swizzle needs the `TextureComponentSwizzle` feature (a validation error otherwise).
-  - `WGPUCompatibilityModeLimits` (the four per-stage storage limits) is honoured in both directions on `WGPULimits`, in any chain order with `WGPUNativeLimits`; `WGPUQueueDescriptor.defaultQueue.label` names the default queue.
-  - `WGPUTextureBindingViewDimension` is relayed to wgpu-core, which validates the layer count per dimension; `wgpuTextureGetTextureBindingViewDimension` reports the resolved value.
+  - `WGPUCompatibilityModeLimits` (the four per-stage storage limits) is relayed in both directions on `WGPULimits`, in any chain order with `WGPUNativeLimits` (wgpu-core then normalizes the four values to the maximum of the three); `WGPUQueueDescriptor.defaultQueue.label` names the default queue.
+  - `WGPUTextureBindingViewDimension` is relayed to wgpu-core, which keeps the dimension only on adapters without the arbitrary binding view dimensions capability (GLES class); elsewhere `wgpuTextureGetTextureBindingViewDimension` reports the value resolved by the packer at creation.
   - Render bundle debug markers (`InsertDebugMarker`, `PushDebugGroup`, `PopDebugGroup`) are recorded, and their balance is validated at `Finish`.
   - A vertex or index binding of size 0 is accepted on render passes and render bundle encoders.
   - The WGSL language feature queries (`wgpuInstanceGetWGSLLanguageFeatures`, `wgpuInstanceHasWGSLLanguageFeature`, `wgpuSupportedWGSLLanguageFeaturesFreeMembers`) report the extensions naga implements.
@@ -32,6 +33,7 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Fixed
 
+- A `WGPUNativeLimits` chain that sets only `maxMultiviewViewCount` no longer pushes the 13 mesh-shader limits to `WGPU_LIMIT_U32_UNDEFINED` (the device request was rejected): every native limit is read on its own, the 7 ray tracing limits included.
 - Render bundle encoding errors are now reported to the device error sink instead of being silently swallowed by `wgpu-core 30`'s removed `bundle_ffi` wrappers.
 - Uncaptured error callbacks now run outside the packer's error-sink lock so callbacks that re-enter the device API (e.g., pushing an error scope) cannot deadlock.
 - `WGPUNativeFeature_RayTracingPipelines` is now reported whenever `EXPERIMENTAL_RAY_TRACING_PIPELINES` is supported instead of being accidentally gated on `VULKAN_EXTERNAL_MEMORY_WIN32`.

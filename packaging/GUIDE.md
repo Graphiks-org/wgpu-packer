@@ -178,16 +178,28 @@ Standard webgpu.h capabilities wired from wgpu 31 (no header change):
   identity swizzle; any other swizzle needs the
   `TextureComponentSwizzle` feature — a validation error otherwise.
 - `WGPUCompatibilityModeLimits` (the four per-stage storage limits)
-  chained on `WGPULimits` is honoured in both directions and in any
-  chain order with `WGPUNativeLimits`: filled by adapter/device
-  `GetLimits`, read from `requiredLimits` in `requestDevice`
-  (`WGPU_LIMIT_U32_UNDEFINED` leaves the adapter value).
+  chained on `WGPULimits` is relayed in both directions, in any chain
+  order with `WGPUNativeLimits`: filled by adapter/device `GetLimits`,
+  read from `requiredLimits` in `requestDevice` (`WGPU_LIMIT_U32_UNDEFINED`
+  leaves the packer's base value: the default limits, or the downlevel
+  ones when the adapter cannot satisfy them).
+  Like wgpu 31, the engine then normalizes the four values as the
+  WebGPU "a new device" steps do: each vertex/fragment limit is raised to
+  `maxStorageBuffersPerShaderStage` / `maxStorageTexturesPerShaderStage`
+  (the maximum of the three). A device can only report a higher
+  vertex/fragment value than requested, never a lower one.
+- `WGPUNativeLimits` is read limit by limit: a chain that sets one limit
+  leaves the others at their base value (mesh-shader and ray tracing
+  limits included), and the whole set comes back through `GetLimits`.
 - `WGPUQueueDescriptor.defaultQueue.label` (in the device descriptor)
   names the default queue.
 - `WGPUTextureBindingViewDimension` (chain on the texture descriptor)
-  is relayed to wgpu-core, which validates the layer count per
-  dimension; `wgpuTextureGetTextureBindingViewDimension` reports the
-  resolved value (the derivation rule when the chain is absent).
+  is relayed to wgpu-core, which validates the layer count and keeps the
+  dimension only on adapters without the arbitrary binding view
+  dimensions capability (GLES class); Metal, DX12 and Vulkan adapters
+  have it. `wgpuTextureGetTextureBindingViewDimension` reports the value
+  resolved by the packer at creation when wgpu-core kept none (explicit
+  chain, else the derivation rule).
 - `WGPUVertexFormat_Snorm10_10_10_2` is a valid vertex format.
 - Render bundle debug markers (`wgpuRenderBundleEncoderInsertDebugMarker`,
   `PushDebugGroup`, `PopDebugGroup`) are recorded and their balance is
@@ -265,7 +277,7 @@ None in v31.0.1.0: every function declared in webgpu.h and wgpu.h is
 implemented, and no exported symbol raises `unimplemented!()`. A stub
 coming back is caught twice: `tests/test_unimplemented.py` fails on any
 `unimplemented!()` body in `ffi/src`, and the header/symbol audit
-(`scripts/checks.py`) reports the declared/exported difference.
+(`tests/checks.py`) reports the declared/exported difference.
 
 Note:
 
