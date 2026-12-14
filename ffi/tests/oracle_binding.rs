@@ -3588,6 +3588,130 @@ fn ray_tracing_pipeline_and_pass_smoke() {
     }
 }
 
+/// The compute subgroup size, the compute pass transitions and the native
+/// Metal buffer are entry points of their own: the subgroup size is 0
+/// without its feature (known with it), transitions inside a compute pass
+/// end and finish with nothing reported, and a buffer gives its MTLBuffer
+/// on macOS. A null buffer is refused without abort.
+#[test]
+fn compute_subgroup_size_transitions_and_metal_buffer_smoke() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        // The subgroup size feature, when the adapter has it.
+        let has_feature = wgpu_packer::wgpuAdapterHasFeature(
+            adapter,
+            WGPUNativeFeature_ComputePipelineSubgroupSize,
+        ) == 1;
+        let feature = WGPUNativeFeature_ComputePipelineSubgroupSize;
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        if has_feature {
+            ddesc.requiredFeatures = &feature;
+            ddesc.requiredFeatureCount = 1;
+        }
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+
+        let shader = make_compute_shader(device);
+        assert!(!shader.is_null(), "{}", errors.describe());
+        let mut cdesc = zeroed::<WGPUComputePipelineDescriptor>();
+        cdesc.compute.module = shader;
+        cdesc.compute.entryPoint = sv(b"main");
+        let pipeline = wgpu_packer::wgpuDeviceCreateComputePipeline(device, Some(&cdesc));
+        assert!(!pipeline.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        let size = wgpu_packer::wgpuComputePipelineGetSubgroupSize(pipeline);
+        if has_feature {
+            assert!(size > 0, "the subgroup size is known with the feature");
+        } else {
+            assert_eq!(size, 0, "0 without the feature");
+        }
+
+        // Transitions inside a compute pass: a storage buffer and a storage
+        // texture view, to the read-write storage state.
+        let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+        bdesc.size = 16;
+        bdesc.usage = WGPUBufferUsage_Storage;
+        let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+        assert!(!buffer.is_null(), "{}", errors.describe());
+        let mut tdesc = texture_descriptor_defaults();
+        tdesc.usage = WGPUTextureUsage_StorageBinding;
+        tdesc.size = WGPUExtent3D {
+            width: 4,
+            height: 4,
+            depthOrArrayLayers: 1,
+        };
+        tdesc.format = WGPUTextureFormat_RGBA8Unorm;
+        let texture = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&tdesc));
+        let view = wgpu_packer::wgpuTextureCreateView(texture, None);
+        assert!(!view.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        let buffer_transition = WGPUBufferTransition {
+            buffer,
+            state: WGPUBufferUses_StorageReadWrite,
+        };
+        let view_transition = WGPUNativeTextureViewTransition {
+            textureView: view,
+            selector: std::ptr::null(),
+            state: WGPUNativeTextureUses_StorageReadWrite,
+        };
+        let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
+        let pass = wgpu_packer::wgpuCommandEncoderBeginComputePass(encoder, None);
+        assert!(!pass.is_null(), "{}", errors.describe());
+        without_contained_panics(|| {
+            // Nothing to do.
+            wgpu_packer::wgpuComputePassEncoderTransitionResources(
+                pass,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            );
+            wgpu_packer::wgpuComputePassEncoderTransitionResources(
+                pass,
+                &buffer_transition,
+                1,
+                &view_transition,
+                1,
+            );
+            wgpu_packer::wgpuComputePassEncoderEnd(pass);
+            wgpu_packer::wgpuComputePassEncoderRelease(pass);
+            let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+            assert!(!commands.is_null(), "{}", errors.describe());
+            wgpu_packer::wgpuCommandBufferRelease(commands);
+        });
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // The native Metal buffer.
+        let native = wgpu_packer::wgpuBufferGetNativeMetalBuffer(buffer);
+        #[cfg(target_os = "macos")]
+        assert!(!native.is_null(), "a MTLBuffer on the Metal backend");
+        #[cfg(not(target_os = "macos"))]
+        let _ = native;
+        let (refused, panics) =
+            contained_panics(|| wgpu_packer::wgpuBufferGetNativeMetalBuffer(std::ptr::null()));
+        assert!(refused.is_null());
+        assert_eq!(panics.len(), 1, "a null buffer is refused, not dereferenced");
+
+        wgpu_packer::wgpuTextureViewRelease(view);
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuBufferRelease(buffer);
+        wgpu_packer::wgpuComputePipelineRelease(pipeline);
+        wgpu_packer::wgpuShaderModuleRelease(shader);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// Final review: smoke the phase 2-3 entry points end to end on a real
 /// adapter — coherent answers, no abort, whatever the support level.
 #[test]

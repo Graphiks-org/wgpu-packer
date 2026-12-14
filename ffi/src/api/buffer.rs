@@ -403,3 +403,32 @@ pub unsafe extern "C" fn wgpuBufferRelease(buffer: native::WGPUBuffer) {
         },
     )
 }
+
+/// The MTLBuffer behind a buffer (Apple platforms, Metal backend). NULL
+/// when the active backend is not Metal. Ownership stays with the packer.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuBufferGetNativeMetalBuffer(
+    buffer: native::WGPUBuffer,
+) -> *mut c_void {
+    crate::ffi_utils::contain_entry(
+        "wgpuBufferGetNativeMetalBuffer",
+        std::ptr::null_mut(),
+        || {
+
+        #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
+        {
+            let buffer = buffer.as_ref().expect("invalid buffer");
+            let hal_buffer = unsafe { buffer.inner.clone().as_hal::<hal::api::Metal>() };
+            if let Some(hal_buffer) = hal_buffer {
+                return hal_buffer.raw_handle() as *const _ as *mut c_void;
+            }
+            std::ptr::null_mut()
+        }
+        #[cfg(not(all(any(target_os = "ios", target_os = "macos"), feature = "metal")))]
+        {
+            let _ = buffer;
+            std::ptr::null_mut()
+        }
+        },
+    )
+}

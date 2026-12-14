@@ -1880,6 +1880,34 @@ typedef struct WGPUNativeTextureTransition {
     WGPUNativeTextureUses state;
 } WGPUNativeTextureTransition;
 
+/** A texture view state transition for wgpuComputePassEncoderTransitionResources. */
+typedef struct WGPUNativeTextureViewTransition {
+    WGPUTextureView textureView;
+    /** NULL = the whole view. */
+    WGPU_NULLABLE WGPUImageSubresourceRange const * selector;
+    WGPUNativeTextureUses state;
+} WGPUNativeTextureViewTransition;
+
+/**
+ * Transitions buffers and texture views to the given states inside a
+ * compute pass (same states as @ref wgpuCommandEncoderTransitionResources).
+ * Validation errors go to the device error handler.
+ */
+WGPU_EXPORT void wgpuComputePassEncoderTransitionResources(WGPUComputePassEncoder computePassEncoder, WGPUBufferTransition const * bufferTransitions, size_t bufferTransitionCount, WGPUNativeTextureViewTransition const * textureTransitions, size_t textureTransitionCount) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * The subgroup size a compute pipeline runs with. 0 when unknown: the
+ * ComputePipelineSubgroupSize feature was not enabled on the device.
+ */
+WGPU_EXPORT uint32_t wgpuComputePipelineGetSubgroupSize(WGPUComputePipeline pipeline) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * The MTLBuffer behind a buffer (Apple platforms, Metal backend).
+ * Ownership is retained by the packer: callers must not release or destroy it.
+ * Returns NULL when the active backend is not Metal or when the handle is unavailable.
+ */
+WGPU_EXPORT void * wgpuBufferGetNativeMetalBuffer(WGPUBuffer buffer) WGPU_FUNCTION_ATTRIBUTE;
+
 /**
  * Chained in @ref WGPUProgrammableStageDescriptor: whether workgroup
  * memory in WGSL is zero-initialized (WebGPU-conformant default is false

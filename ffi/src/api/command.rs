@@ -574,23 +574,8 @@ pub unsafe extern "C" fn wgpuCommandEncoderTransitionResources(
                 .iter()
                 .map(|transition| {
                     let texture = transition.texture.as_ref().expect("invalid texture");
-                    let selector = transition.selector.as_ref().map(|range| {
-                        // A count of 0 means "to the end" for both axes.
-                        let mips_end = if range.mipLevelCount == 0 {
-                            u32::MAX
-                        } else {
-                            range.baseMipLevel.saturating_add(range.mipLevelCount)
-                        };
-                        let layers_end = if range.arrayLayerCount == 0 {
-                            u32::MAX
-                        } else {
-                            range.baseArrayLayer.saturating_add(range.arrayLayerCount)
-                        };
-                        wgt::TextureSelector {
-                            mips: range.baseMipLevel..mips_end,
-                            layers: range.baseArrayLayer..layers_end,
-                        }
-                    });
+                    let selector =
+                        transition.selector.as_ref().map(conv::map_texture_selector);
                     wgt::TextureTransition {
                         texture: texture.inner.clone(),
                         selector,

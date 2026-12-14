@@ -328,3 +328,67 @@ pub unsafe extern "C" fn wgpuComputePassEncoderWriteTimestamp(
         },
     )
 }
+
+/// The subgroup size a compute pipeline runs with (wgpu 31). 0 when the
+/// ComputePipelineSubgroupSize feature was not enabled on the device.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuComputePipelineGetSubgroupSize(
+    pipeline: native::WGPUComputePipeline,
+) -> u32 {
+    crate::ffi_utils::contain_entry("wgpuComputePipelineGetSubgroupSize", 0, || {
+        let pipeline = pipeline.as_ref().expect("invalid compute pipeline");
+
+        pipeline.inner.get_subgroup_size().unwrap_or(0)
+    })
+}
+
+/// Transitions buffers and texture views inside a compute pass. Validation
+/// errors are routed by wgpu-core to the device error bridge.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuComputePassEncoderTransitionResources(
+    pass: native::WGPUComputePassEncoder,
+    buffer_transitions: *const native::WGPUBufferTransition,
+    buffer_transition_count: usize,
+    texture_transitions: *const native::WGPUNativeTextureViewTransition,
+    texture_transition_count: usize,
+) {
+    crate::ffi_utils::contain_entry(
+        "wgpuComputePassEncoderTransitionResources",
+        (),
+        || {
+
+        let pass = pass.as_ref().expect("invalid compute pass");
+        let encoder = pass.encoder.as_mut().expect("invalid compute pass encoder");
+
+        // BufferUses kept its bit values in wgpu 31: the C flags are still
+        // mapped bit for bit. The texture uses are mapped by name.
+        let buffers: Vec<wgt::BufferTransition<Arc<wgc::resource::Buffer>>> =
+            make_slice(buffer_transitions, buffer_transition_count)
+                .iter()
+                .map(|transition| wgt::BufferTransition {
+                    buffer: transition.buffer.as_ref().expect("invalid buffer").inner.clone(),
+                    state: wgt::BufferUses::from_bits_retain(transition.state as u16),
+                })
+                .collect();
+
+        let textures: Vec<wgt::TextureTransition<Arc<wgc::resource::TextureView>>> =
+            make_slice(texture_transitions, texture_transition_count)
+                .iter()
+                .map(|transition| {
+                    let view = transition.textureView.as_ref().expect("invalid texture view");
+                    wgt::TextureTransition {
+                        texture: view.inner.clone(),
+                        selector: transition
+                            .selector
+                            .as_ref()
+                            .map(crate::conv::map_texture_selector),
+                        state: crate::conv::map_native_texture_uses(transition.state as u32)
+                            .expect("invalid native texture uses for transition"),
+                    }
+                })
+                .collect();
+
+        encoder.transition_resources(buffers.into_iter(), textures.into_iter());
+        },
+    )
+}

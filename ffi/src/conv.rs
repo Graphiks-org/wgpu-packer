@@ -2414,6 +2414,25 @@ pub unsafe fn map_surface(
     panic!("Error: Unsupported Surface");
 }
 
+/// Maps the subresource range of a transition selector. A count of 0
+/// means "to the end" for both axes.
+pub(crate) fn map_texture_selector(range: &native::WGPUImageSubresourceRange) -> wgt::TextureSelector {
+    let mips_end = if range.mipLevelCount == 0 {
+        u32::MAX
+    } else {
+        range.baseMipLevel.saturating_add(range.mipLevelCount)
+    };
+    let layers_end = if range.arrayLayerCount == 0 {
+        u32::MAX
+    } else {
+        range.baseArrayLayer.saturating_add(range.arrayLayerCount)
+    };
+    wgt::TextureSelector {
+        mips: range.baseMipLevel..mips_end,
+        layers: range.baseArrayLayer..layers_end,
+    }
+}
+
 /// Maps the WGPUSurfaceColorManagement chain to wgpu-types' color space.
 ///
 /// `SRGB` + `Standard` is `Auto`, the wgpu 30 default. `DisplayP3` and

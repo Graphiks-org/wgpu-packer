@@ -133,6 +133,16 @@ void wgpu_headers_compile_probe(void) {
     (void)wgpuRayTracingPassEncoderAddRef(NULL);
     (void)wgpuRayTracingPassEncoderRelease(NULL);
 
+    /* Compute pass transitions, the compute subgroup size, the Metal buffer. */
+    (void)wgpuComputePassEncoderTransitionResources(NULL, NULL, 0, NULL, 0);
+    (void)wgpuComputePipelineGetSubgroupSize(NULL);
+    (void)wgpuBufferGetNativeMetalBuffer(NULL);
+    WGPUNativeTextureViewTransition view_transition;
+    view_transition.textureView = NULL;
+    view_transition.selector = NULL;
+    view_transition.state = (WGPUNativeTextureUses)WGPUNativeTextureUses_StorageReadWrite;
+    (void)view_transition;
+
     WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
                                | WGPUNativeBufferUsage_TlasInput;
     WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task
