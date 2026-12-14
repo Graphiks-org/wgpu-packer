@@ -48,7 +48,6 @@ pub(crate) struct BufferData {
 pub struct WGPUBufferImpl {
     pub(crate) inner: Arc<wgc::resource::Buffer>,
     pub(crate) instance: Arc<WGPUInstanceImpl>,
-    pub(crate) error_sink: ErrorSink,
     pub(crate) data: BufferData,
 }
 
@@ -64,7 +63,6 @@ pub struct WGPUCommandEncoderImpl {
 
 pub struct WGPUComputePassEncoderImpl {
     pub(crate) encoder: *mut ComputePass,
-    pub(crate) error_sink: ErrorSink,
 }
 impl Drop for WGPUComputePassEncoderImpl {
     fn drop(&mut self) {
@@ -158,7 +156,6 @@ pub struct WGPUQuerySetImpl {
 
 pub struct WGPUQueueImpl {
     pub(crate) queue: Arc<WGPUQueueHandle>,
-    pub(crate) error_sink: ErrorSink,
 }
 
 pub struct WGPURenderBundleImpl {
@@ -167,7 +164,6 @@ pub struct WGPURenderBundleImpl {
 
 pub struct WGPURenderBundleEncoderImpl {
     pub(crate) encoder: *mut Option<*mut wgc::command::RenderBundleEncoder>,
-    pub(crate) error_sink: ErrorSink,
 }
 impl Drop for WGPURenderBundleEncoderImpl {
     fn drop(&mut self) {
@@ -220,13 +216,11 @@ pub struct WGPUShaderModuleImpl {
 }
 
 pub(crate) struct SurfaceData {
-    pub(crate) error_sink: ErrorSink,
     pub(crate) texture_data: TextureData,
 }
 
 pub struct WGPUSurfaceImpl {
     pub(crate) inner: Arc<wgc::instance::Surface>,
-    pub(crate) instance: Arc<WGPUInstanceImpl>,
     pub(crate) data: Mutex<Option<SurfaceData>>,
     // Shared bool between Texture & Surface to track surface_present calls
     pub(crate) has_surface_presented: Arc<atomic::AtomicBool>,
@@ -263,7 +257,6 @@ pub struct WGPUPipelineCacheImpl {
 
 pub struct WGPUTextureImpl {
     pub(crate) inner: Arc<wgc::resource::Texture>,
-    pub(crate) error_sink: ErrorSink,
     pub(crate) data: TextureData,
     pub(crate) surface: Option<Arc<wgc::instance::Surface>>,
     // Shared bool between Texture & Surface to track surface_present calls

@@ -134,7 +134,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateBuffer(
         Arc::into_raw(Arc::new(WGPUBufferImpl {
             inner: buffer,
             instance: device.adapter.instance.clone(),
-            error_sink: device.error_sink.clone(),
             data: BufferData {
                 usage: descriptor.usage,
                 size: descriptor.size,
@@ -198,7 +197,7 @@ fn zero_init_from_chain(chain: *const native::WGPUChainedStruct) -> bool {
 }
 unsafe fn map_compute_pipeline_descriptor(
     descriptor: &native::WGPUComputePipelineDescriptor,
-) -> wgc::pipeline::ComputePipelineDescriptor {
+) -> wgc::pipeline::ComputePipelineDescriptor<'static> {
     wgc::pipeline::ComputePipelineDescriptor {
         label: string_view_into_label(descriptor.label),
         layout: descriptor.layout.as_ref().map(|v| v.inner.clone()),
@@ -448,7 +447,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderBundleEncoder(
 
         Arc::into_raw(Arc::new(WGPURenderBundleEncoderImpl {
             encoder: Box::into_raw(Box::new(Some(Box::into_raw(encoder)))),
-            error_sink: device.error_sink.clone(),
         }))
         },
     )
@@ -458,7 +456,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderBundleEncoder(
 /// synchronous and async variants (cf. map_compute_pipeline_descriptor).
 unsafe fn map_render_pipeline_descriptor(
     descriptor: &native::WGPURenderPipelineDescriptor,
-) -> wgc::pipeline::ResolvedGeneralRenderPipelineDescriptor {
+) -> wgc::pipeline::ResolvedGeneralRenderPipelineDescriptor<'static> {
     wgc::pipeline::GeneralRenderPipelineDescriptor {
         label: string_view_into_label(descriptor.label),
         layout: descriptor.layout.as_ref().map(|v| v.inner.clone()),
@@ -1044,7 +1042,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
 
         Arc::into_raw(Arc::new(WGPUTextureImpl {
             inner: texture,
-            error_sink: device.error_sink.clone(),
             surface: None,
             has_surface_presented: Arc::default(),
             data: TextureData {
@@ -1293,15 +1290,12 @@ pub unsafe extern "C" fn wgpuDeviceGetQueue(device: native::WGPUDevice) -> nativ
         std::ptr::null(),
         || {
 
-        let (queue, error_sink) = {
+        let queue = {
             let device = device.as_ref().expect("invalid device");
-            (&device.queue, &device.error_sink)
+            &device.queue
         };
 
-        Arc::into_raw(Arc::new(WGPUQueueImpl {
-            queue: queue.clone(),
-            error_sink: error_sink.clone(),
-        }))
+        Arc::into_raw(Arc::new(WGPUQueueImpl { queue: queue.clone() }))
         },
     )
 }
@@ -1666,7 +1660,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModulePassthrough(
 /// ProgrammableStageDescriptor.
 unsafe fn map_compute_state(
     state: &native::WGPUComputeState,
-) -> wgc::pipeline::ProgrammableStageDescriptor {
+) -> wgc::pipeline::ProgrammableStageDescriptor<'static> {
     wgc::pipeline::ProgrammableStageDescriptor {
         module: state
             .module
@@ -1691,7 +1685,7 @@ unsafe fn map_compute_state(
 
 unsafe fn map_mesh_pipeline_descriptor(
     descriptor: &native::WGPUMeshPipelineDescriptor,
-) -> wgc::pipeline::ResolvedGeneralRenderPipelineDescriptor {
+) -> wgc::pipeline::ResolvedGeneralRenderPipelineDescriptor<'static> {
     wgc::pipeline::GeneralRenderPipelineDescriptor {
         label: string_view_into_label(descriptor.label),
         layout: descriptor.layout.as_ref().map(|v| v.inner.clone()),

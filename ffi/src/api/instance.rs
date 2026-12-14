@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use crate::utils::{make_slice, str_into_string_view, string_view_into_str};
 
 use crate::callbacks::*;
-use crate::conv;
 use crate::error::*;
 use crate::follow_chain;
 use crate::future::{self, Source};
@@ -206,8 +205,6 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
         || {
 
         let instance_ref = instance.as_ref().expect("invalid instance");
-        Arc::increment_strong_count(instance);
-        let instance_arc = Arc::from_raw(instance as *const WGPUInstanceImpl);
         let descriptor = descriptor.expect("invalid descriptor");
 
         let create_surface_params = follow_chain!(
@@ -260,7 +257,6 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
 
         Arc::into_raw(Arc::new(WGPUSurfaceImpl {
             inner: surface,
-            instance: instance_arc,
             data: Mutex::default(),
             has_surface_presented: Arc::default(),
         }))

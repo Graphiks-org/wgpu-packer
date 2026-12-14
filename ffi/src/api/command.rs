@@ -89,7 +89,6 @@ pub unsafe extern "C" fn wgpuCommandEncoderBeginComputePass(
         let pass = command_encoder.inner.begin_compute_pass(&desc);
         Arc::into_raw(Arc::new(WGPUComputePassEncoderImpl {
             encoder: Box::into_raw(Box::new(pass)),
-            error_sink: command_encoder.error_sink.clone(),
         }))
         },
     )

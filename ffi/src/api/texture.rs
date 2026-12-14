@@ -5,7 +5,6 @@ use std::{
 use crate::utils::string_view_into_label;
 
 use crate::conv;
-use crate::error::*;
 use crate::native;
 use crate::objects::*;
 

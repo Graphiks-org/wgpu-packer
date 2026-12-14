@@ -29,25 +29,23 @@ pub unsafe extern "C" fn wgpuSurfaceConfigure(
             .device
             .as_ref()
             .expect("invalid device for surface configuration");
-        let context = &device.context;
 
         let surface_config = follow_chain!(map_surface_configuration(
             (config),
             WGPUSType_SurfaceConfigurationExtras => native::WGPUSurfaceConfigurationExtras
         ));
 
-        match context.surface_configure(surface.id, device.id, &surface_config) {
+        match surface.inner.configure(&device.inner, &surface_config) {
             // webgpu.h: a configure validation error leaves the surface
             // unconfigured — getCurrentTexture then reports Error through its
             // out-status. Never a process abort.
-            Some(cause) => {
+            Err(cause) => {
                 log::error!("wgpuSurfaceConfigure: {cause}");
                 *surface.data.lock() = None;
             }
-            None => {
+            Ok(()) => {
                 let mut surface_data_guard = surface.data.lock();
                 *surface_data_guard = Some(SurfaceData {
-                    error_sink: device.error_sink.clone(),
                     texture_data: TextureData {
                         usage: config.usage,
                         dimension: native::WGPUTextureDimension_2D,
@@ -87,14 +85,11 @@ pub unsafe extern "C" fn wgpuSurfaceGetCapabilities(
         native::WGPUStatus_Error,
         || {
 
-        let (adapter_id, context) = {
-            let adapter = adapter.as_ref().expect("invalid adapter");
-            (adapter.id, &adapter.context)
-        };
-        let surface_id = surface.as_ref().expect("invalid surface").id;
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        let surface = surface.as_ref().expect("invalid surface");
         let capabilities = capabilities.expect("invalid return pointer \"capabilities\"");
 
-        let caps = match context.surface_get_capabilities(surface_id, adapter_id) {
+        let caps = match surface.inner.get_capabilities(&adapter.inner) {
             Ok(caps) => caps,
             Err(
                 wgc::instance::GetSurfaceSupportError::FailedToRetrieveSurfaceCapabilitiesForAdapter,
@@ -186,7 +181,6 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
         || {
 
         let surface = surface.as_ref().expect("invalid surface");
-        let context = &surface.context;
         let surface_texture = surface_texture.expect("invalid return pointer \"surface_texture\"");
 
         let surface_data_guard = surface.data.lock();
@@ -203,7 +197,7 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
             }
         };
 
-        match context.surface_get_current_texture(surface.id, None) {
+        match surface.inner.get_current_texture() {
             Ok(wgc::present::SurfaceOutput { status, texture }) => {
                 surface
                     .has_surface_presented
@@ -225,12 +219,10 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
                     }
                 };
                 surface_texture.texture = match texture {
-                    Some(texture_id) => Arc::into_raw(Arc::new(WGPUTextureImpl {
-                        context: context.clone(),
-                        id: texture_id,
-                        error_sink: surface_data.error_sink.clone(),
+                    Some(inner) => Arc::into_raw(Arc::new(WGPUTextureImpl {
+                        inner,
                         data: surface_data.texture_data,
-                        surface_id: Some(surface.id),
+                        surface: Some(surface.inner.clone()),
                         has_surface_presented: surface.has_surface_presented.clone(),
                     })),
                     None => std::ptr::null_mut(),
@@ -254,7 +246,6 @@ pub unsafe extern "C" fn wgpuSurfacePresent(surface: native::WGPUSurface) -> nat
         || {
 
         let surface = surface.as_ref().expect("invalid surface");
-        let context = &surface.context;
 
         // The flag is set BEFORE presenting: wgpu-core takes the image away from
         // the surface during present, so a texture released between the two lines
@@ -264,7 +255,7 @@ pub unsafe extern "C" fn wgpuSurfacePresent(surface: native::WGPUSurface) -> nat
             .has_surface_presented
             .store(true, atomic::Ordering::SeqCst);
 
-        match context.surface_present(surface.id) {
+        match surface.inner.present() {
             // Honest statuses: this header revision's WGPUStatus
             // has no SuccessSuboptimal — Suboptimal stays Success with a
             // log, the degraded states report Error.
@@ -296,6 +287,7 @@ pub unsafe extern "C" fn wgpuSurfaceUnconfigure(surface: native::WGPUSurface) {
         let surface = surface.as_ref().expect("invalid surface");
         let mut surface_data_guard = surface.data.lock();
         let _ = surface_data_guard.take(); // drop SurfaceData
+        surface.inner.unconfigure();
         surface
             .has_surface_presented
             .store(false, atomic::Ordering::SeqCst);
@@ -378,9 +370,7 @@ pub unsafe extern "C" fn wgpuSurfaceGetDisplayHdrInfo(
         let adapter = adapter.as_ref().expect("invalid adapter");
         let info = info.as_mut().expect("invalid return pointer \"info\"");
 
-        let hdr = adapter
-            .context
-            .surface_display_hdr_info(surface.id, adapter.id);
+        let hdr = surface.inner.display_hdr_info(&adapter.inner);
 
         fn f(v: Option<f32>) -> f32 {
             v.unwrap_or(f32::NAN)
