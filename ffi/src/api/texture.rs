@@ -21,10 +21,7 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
         std::ptr::null(),
         || {
 
-        let (texture_id, context, error_sink) = {
-            let texture = texture.as_ref().expect("invalid texture");
-            (texture.id, &texture.context, &texture.error_sink)
-        };
+        let texture = texture.as_ref().expect("invalid texture");
 
         let desc = match descriptor {
             Some(descriptor) => wgc::resource::TextureViewDescriptor {
@@ -48,18 +45,18 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
                         _ => Some(descriptor.arrayLayerCount),
                     },
                 },
+                // The chained WGPUTextureComponentSwizzleDescriptor is not
+                // relayed yet: identity swizzle.
+                swizzle: wgt::TextureComponentSwizzle::default(),
             },
             None => wgc::resource::TextureViewDescriptor::default(),
         };
 
-        let (texture_view_id, error) = context.texture_create_view(texture_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, None, "wgpuTextureCreateView");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let texture_view = texture.inner.create_view(&desc);
 
         Arc::into_raw(Arc::new(WGPUTextureViewImpl {
-            context: context.clone(),
-            id: texture_view_id,
+            inner: texture_view,
         }))
         },
     )
@@ -72,13 +69,10 @@ pub unsafe extern "C" fn wgpuTextureDestroy(texture: native::WGPUTexture) {
         (),
         || {
 
-        let (texture_id, context) = {
-            let texture = texture.as_ref().expect("invalid texture");
-            (texture.id, &texture.context)
-        };
+        let texture = texture.as_ref().expect("invalid texture");
 
         // Per spec, no error to report. Even calling destroy multiple times is valid.
-        context.texture_destroy(texture_id);
+        texture.inner.destroy();
         },
     )
 }
@@ -175,7 +169,7 @@ pub unsafe extern "C" fn wgpuTextureGetTextureBindingViewDimension(
         || {
 
         // Resolved at creation packer-side (explicit chained value or derivation
-        // rule): wgc 30 does not expose this concept (gfx-rs/wgpu#7428).
+        // rule): the wgpu field is not relayed yet.
         let texture = texture.as_ref().expect("invalid texture");
         texture.data.texture_binding_view_dimension
         },
@@ -222,9 +216,8 @@ pub unsafe extern "C" fn wgpuTextureGetNativeMetalTexture(
         #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
         {
             let texture = texture.as_ref().expect("invalid texture");
-            let hal_texture = texture
-                .context
-                .texture_as_hal::<hal::api::Metal>(texture.id);
+            let hal_texture =
+                unsafe { texture.inner.clone().as_hal::<hal::api::Metal>() };
             if let Some(hal_texture) = hal_texture {
                 return hal_texture.raw_handle() as *const _ as *mut c_void;
             }
