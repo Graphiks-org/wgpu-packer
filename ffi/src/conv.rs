@@ -452,6 +452,7 @@ pub unsafe fn map_instance_descriptor(
                     force_shader_model: map_dxc_max_shader_model(extras.dxcMaxShaderModel),
                     ..Default::default()
                 },
+                vulkan: Default::default(),
                 noop: Default::default(),
             },
             flags: map_instance_flags(extras.flags),
@@ -609,6 +610,7 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 },
                 _ => wgt::ExperimentalFeatures::disabled(),
             },
+            default_queue: wgt::QueueDescriptor { label: None },
         },
         match des.uncapturedErrorCallbackInfo.callback {
             None => None,
@@ -631,7 +633,8 @@ pub unsafe fn map_pipeline_layout_descriptor<'a>(
                 layout
                     .as_ref()
                     .expect("invalid bind group layout for pipeline layout descriptor")
-                    .id,
+                    .inner
+                    .clone(),
             )
         })
         .collect::<Vec<_>>();
@@ -926,13 +929,14 @@ pub unsafe fn map_shader_module<'a>(
 #[inline]
 pub unsafe fn map_image_copy_texture(
     native: &native::WGPUTexelCopyTextureInfo,
-) -> wgc::command::TexelCopyTextureInfo {
+) -> wgt::TexelCopyTextureInfo<std::sync::Arc<wgc::resource::Texture>> {
     wgt::TexelCopyTextureInfo {
         texture: native
             .texture
             .as_ref()
             .expect("invalid texture for image copy texture")
-            .id,
+            .inner
+            .clone(),
         mip_level: native.mipLevel,
         origin: map_origin3d(&native.origin),
         aspect: map_texture_aspect_native(native.aspect).unwrap_or(wgt::TextureAspect::All),
@@ -942,13 +946,14 @@ pub unsafe fn map_image_copy_texture(
 #[inline]
 pub unsafe fn map_image_copy_buffer(
     native: &native::WGPUTexelCopyBufferInfo,
-) -> wgc::command::TexelCopyBufferInfo {
+) -> wgt::TexelCopyBufferInfo<std::sync::Arc<wgc::resource::Buffer>> {
     wgt::TexelCopyBufferInfo {
         buffer: native
             .buffer
             .as_ref()
             .expect("invalid buffer for image copy buffer")
-            .id,
+            .inner
+            .clone(),
         layout: map_texture_data_layout(&native.layout),
     }
 }
@@ -1285,48 +1290,6 @@ pub fn map_stencil_face_state(
     }
 }
 
-#[inline]
-pub fn map_storage_report(report: &wgc::registry::RegistryReport) -> native::WGPURegistryReport {
-    native::WGPURegistryReport {
-        numAllocated: report.num_allocated,
-        numKeptFromUser: report.num_kept_from_user,
-        numReleasedFromUser: report.num_released_from_user,
-        elementSize: report.element_size,
-    }
-}
-
-#[inline]
-pub fn map_hub_report(report: &wgc::hub::HubReport) -> native::WGPUHubReport {
-    native::WGPUHubReport {
-        adapters: map_storage_report(&report.adapters),
-        devices: map_storage_report(&report.devices),
-        queues: map_storage_report(&report.queues),
-        pipelineLayouts: map_storage_report(&report.pipeline_layouts),
-        shaderModules: map_storage_report(&report.shader_modules),
-        bindGroupLayouts: map_storage_report(&report.bind_group_layouts),
-        bindGroups: map_storage_report(&report.bind_groups),
-        commandBuffers: map_storage_report(&report.command_buffers),
-        renderBundles: map_storage_report(&report.render_bundles),
-        renderPipelines: map_storage_report(&report.render_pipelines),
-        computePipelines: map_storage_report(&report.compute_pipelines),
-        pipelineCaches: map_storage_report(&report.pipeline_caches),
-        querySets: map_storage_report(&report.query_sets),
-        buffers: map_storage_report(&report.buffers),
-        textures: map_storage_report(&report.textures),
-        textureViews: map_storage_report(&report.texture_views),
-        samplers: map_storage_report(&report.samplers),
-    }
-}
-
-#[inline]
-pub fn write_global_report(
-    native_report: &mut native::WGPUGlobalReport,
-    report: &wgc::global::GlobalReport,
-) {
-    native_report.surfaces = map_storage_report(&report.surfaces);
-    native_report.hub = map_hub_report(&report.hub);
-}
-
 /// Resolves the binding view dimension of a texture (webgpu.h
 /// WGPUTextureBindingViewDimension): explicit value if chained and defined,
 /// otherwise derived from the dimension type (1D / 3D / multisample -> 2D;
@@ -1582,13 +1545,7 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
     if features.contains(wgt::Features::SHADER_INT64_ATOMIC_ALL_OPS) {
         temp.push(native::WGPUNativeFeature_ShaderInt64AtomicAllOps);
     }
-    if features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
-        temp.push(native::WGPUNativeFeature_VulkanGoogleDisplayTiming);
-    }
-    if features.contains(wgt::Features::VULKAN_EXTERNAL_MEMORY_WIN32) {
-        temp.push(native::WGPUNativeFeature_VulkanExternalMemoryWin32);
-        temp.push(native::WGPUNativeFeature_VulkanExternalMemoryFd);
-        temp.push(native::WGPUNativeFeature_VulkanExternalMemoryDmaBuf);
+    if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES) {
         temp.push(native::WGPUNativeFeature_RayTracingPipelines);
     }
     if features.contains(wgt::Features::TEXTURE_INT64_ATOMIC) {
@@ -1713,10 +1670,6 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
         native::WGPUNativeFeature_PipelineCache => Some(Features::PIPELINE_CACHE),
         native::WGPUNativeFeature_ShaderInt64AtomicMinMax => Some(Features::SHADER_INT64_ATOMIC_MIN_MAX),
         native::WGPUNativeFeature_ShaderInt64AtomicAllOps => Some(Features::SHADER_INT64_ATOMIC_ALL_OPS),
-        native::WGPUNativeFeature_VulkanGoogleDisplayTiming => Some(Features::VULKAN_GOOGLE_DISPLAY_TIMING),
-        native::WGPUNativeFeature_VulkanExternalMemoryWin32 => Some(Features::VULKAN_EXTERNAL_MEMORY_WIN32),
-        native::WGPUNativeFeature_VulkanExternalMemoryFd => Some(Features::VULKAN_EXTERNAL_MEMORY_FD),
-        native::WGPUNativeFeature_VulkanExternalMemoryDmaBuf => Some(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
         native::WGPUNativeFeature_RayTracingPipelines => Some(Features::EXPERIMENTAL_RAY_TRACING_PIPELINES),
         native::WGPUNativeFeature_TextureInt64Atomic => Some(Features::TEXTURE_INT64_ATOMIC),
         native::WGPUNativeFeature_UniformBufferBindingArrays => Some(Features::UNIFORM_BUFFER_BINDING_ARRAYS),
@@ -1803,7 +1756,7 @@ pub fn map_bind_group_entry<'a>(
     if let Some(handle) = external.and_then(|external| unsafe { external.externalTexture.as_ref() }) {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::ExternalTexture(handle.id),
+            resource: wgc::binding_model::BindingResource::ExternalTexture(handle.inner.clone()),
         };
     }
     if let Some(buffer) = unsafe { entry.buffer.as_ref() } {
@@ -1811,7 +1764,7 @@ pub fn map_bind_group_entry<'a>(
             binding: entry.binding,
             resource: wgc::binding_model::BindingResource::Buffer(
                 wgc::binding_model::BufferBinding {
-                    buffer: buffer.id,
+                    buffer: buffer.inner.clone(),
                     offset: entry.offset,
                     size: match entry.size {
                         0 => panic!("invalid size"),
@@ -1824,12 +1777,12 @@ pub fn map_bind_group_entry<'a>(
     } else if let Some(sampler) = unsafe { entry.sampler.as_ref() } {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::Sampler(sampler.id),
+            resource: wgc::binding_model::BindingResource::Sampler(sampler.inner.clone()),
         };
     } else if let Some(texture_view) = unsafe { entry.textureView.as_ref() } {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::TextureView(texture_view.id),
+            resource: wgc::binding_model::BindingResource::TextureView(texture_view.inner.clone()),
         };
     } else if let Some(extras) = extras {
         if let Some(texture_views) = unsafe { extras.textureViews.as_ref() } {
@@ -1838,7 +1791,8 @@ pub fn map_bind_group_entry<'a>(
                 .map(|v| {
                     unsafe { v.as_ref() }
                         .expect("invalid texture views for bind group entry extras")
-                        .id
+                        .inner
+                        .clone()
                 })
                 .collect();
             return wgc::binding_model::BindGroupEntry {
@@ -1851,7 +1805,8 @@ pub fn map_bind_group_entry<'a>(
                 .map(|v| {
                     unsafe { v.as_ref() }
                         .expect("invalid sampler for bind group entry extras")
-                        .id
+                        .inner
+                        .clone()
                 })
                 .collect();
             return wgc::binding_model::BindGroupEntry {
@@ -1864,7 +1819,8 @@ pub fn map_bind_group_entry<'a>(
                 .map(|v| wgc::binding_model::BufferBinding {
                     buffer: unsafe { v.as_ref() }
                         .expect("invalid buffers for bind group entry extras")
-                        .id,
+                        .inner
+                        .clone(),
                     offset: entry.offset,
                     size: if entry.size == 0 {
                         None
@@ -1893,7 +1849,8 @@ pub fn map_bind_group_layout_entry(
     if external.is_some() {
         return wgt::BindGroupLayoutEntry {
             binding: entry.binding,
-            visibility: from_u64_bits(entry.visibility).expect("invalid visibility for external texture binding layout"),
+            visibility: map_shader_stage_flags(entry.visibility)
+                .expect("invalid visibility for external texture binding layout"),
             ty: wgt::BindingType::ExternalTexture,
             count: None,
         };
@@ -2007,7 +1964,7 @@ pub fn map_bind_group_layout_entry(
     wgt::BindGroupLayoutEntry {
         ty,
         binding: entry.binding,
-        visibility: from_u64_bits(entry.visibility)
+        visibility: map_shader_stage_flags(entry.visibility)
             .expect("invalid visibility for bind group layout entry"),
         count: NonZeroU32::new(entry.bindingArraySize)
             .or_else(|| extras.and_then(|v| NonZeroU32::new(v.count))),
@@ -2409,6 +2366,121 @@ pub fn from_u64_bits<T: bitflags::Flags<Bits = u32>>(value: u64) -> Option<T> {
     T::from_bits(value as u32)
 }
 
+pub(crate) fn map_buffer_usage_flags(value: u64) -> Option<wgt::BufferUsages> {
+    const STANDARD_BITS: &[(u64, wgt::BufferUsages)] = &[
+        (native::WGPUBufferUsage_MapRead, wgt::BufferUsages::MAP_READ),
+        (native::WGPUBufferUsage_MapWrite, wgt::BufferUsages::MAP_WRITE),
+        (native::WGPUBufferUsage_CopySrc, wgt::BufferUsages::COPY_SRC),
+        (native::WGPUBufferUsage_CopyDst, wgt::BufferUsages::COPY_DST),
+        (native::WGPUBufferUsage_Index, wgt::BufferUsages::INDEX),
+        (native::WGPUBufferUsage_Vertex, wgt::BufferUsages::VERTEX),
+        (native::WGPUBufferUsage_Uniform, wgt::BufferUsages::UNIFORM),
+        (native::WGPUBufferUsage_Storage, wgt::BufferUsages::STORAGE),
+        (native::WGPUBufferUsage_Indirect, wgt::BufferUsages::INDIRECT),
+        (
+            native::WGPUBufferUsage_QueryResolve,
+            wgt::BufferUsages::QUERY_RESOLVE,
+        ),
+    ];
+    let mut out = wgt::BufferUsages::empty();
+    let mut remaining = value;
+    for &(mask, flag) in STANDARD_BITS {
+        if remaining & mask != 0 {
+            out |= flag;
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn map_shader_stage_flags(value: u64) -> Option<wgt::ShaderStages> {
+    const STANDARD_BITS: &[(u64, wgt::ShaderStages)] = &[
+        (native::WGPUShaderStage_Vertex, wgt::ShaderStages::VERTEX),
+        (native::WGPUShaderStage_Fragment, wgt::ShaderStages::FRAGMENT),
+        (native::WGPUShaderStage_Compute, wgt::ShaderStages::COMPUTE),
+    ];
+    let mut out = wgt::ShaderStages::empty();
+    let mut remaining = value;
+    for &(mask, flag) in STANDARD_BITS {
+        if remaining & mask != 0 {
+            out |= flag;
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn map_native_texture_uses(value: u32) -> Option<wgt::TextureUses> {
+    const BITS: &[(u32, wgt::TextureUses)] = &[
+        (
+            native::WGPUNativeTextureUses_Uninitialized as u32,
+            wgt::TextureUses::UNINITIALIZED,
+        ),
+        (
+            native::WGPUNativeTextureUses_Present as u32,
+            wgt::TextureUses::PRESENT,
+        ),
+        (
+            native::WGPUNativeTextureUses_CopySrc as u32,
+            wgt::TextureUses::COPY_SRC,
+        ),
+        (
+            native::WGPUNativeTextureUses_CopyDst as u32,
+            wgt::TextureUses::COPY_DST,
+        ),
+        (
+            native::WGPUNativeTextureUses_Resource as u32,
+            wgt::TextureUses::RESOURCE,
+        ),
+        (
+            native::WGPUNativeTextureUses_ColorTarget as u32,
+            wgt::TextureUses::COLOR_TARGET,
+        ),
+        (
+            native::WGPUNativeTextureUses_DepthStencilRead as u32,
+            wgt::TextureUses::DEPTH_READ.union(wgt::TextureUses::STENCIL_READ),
+        ),
+        (
+            native::WGPUNativeTextureUses_DepthStencilWrite as u32,
+            wgt::TextureUses::DEPTH_WRITE.union(wgt::TextureUses::STENCIL_WRITE),
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageReadOnly as u32,
+            wgt::TextureUses::STORAGE_READ_ONLY,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageWriteOnly as u32,
+            wgt::TextureUses::STORAGE_WRITE_ONLY,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageReadWrite as u32,
+            wgt::TextureUses::STORAGE_READ_WRITE,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageAtomic as u32,
+            wgt::TextureUses::STORAGE_ATOMIC,
+        ),
+    ];
+    let mut out = wgt::TextureUses::empty();
+    let mut remaining = value;
+    for &(mask, flag) in BITS {
+        if remaining & mask != 0 {
+            out |= flag;
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2638,5 +2710,73 @@ mod tests {
             map_bind_group_layout_entry(&entry, None, None).count,
             std::num::NonZeroU32::new(4)
         );
+    }
+
+    #[test]
+    fn buffer_usage_flags_accept_standard_and_reject_texel_buffer() {
+        assert_eq!(
+            map_buffer_usage_flags(0x200),
+            Some(wgt::BufferUsages::QUERY_RESOLVE)
+        );
+        assert_eq!(map_buffer_usage_flags(0x400), None);
+        assert_eq!(map_buffer_usage_flags(0), Some(wgt::BufferUsages::empty()));
+    }
+
+    #[test]
+    fn shader_stage_flags_accept_standard_only() {
+        assert_eq!(
+            map_shader_stage_flags(7),
+            Some(
+                wgt::ShaderStages::VERTEX
+                    | wgt::ShaderStages::FRAGMENT
+                    | wgt::ShaderStages::COMPUTE
+            )
+        );
+        assert_eq!(map_shader_stage_flags(8), None);
+    }
+
+    #[test]
+    fn native_texture_uses_map_by_name() {
+        assert_eq!(
+            map_native_texture_uses(1 << 6),
+            Some(wgt::TextureUses::DEPTH_READ | wgt::TextureUses::STENCIL_READ)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 7),
+            Some(wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 8),
+            Some(wgt::TextureUses::STORAGE_READ_ONLY)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 9),
+            Some(wgt::TextureUses::STORAGE_WRITE_ONLY)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 10),
+            Some(wgt::TextureUses::STORAGE_READ_WRITE)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 11),
+            Some(wgt::TextureUses::STORAGE_ATOMIC)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 5),
+            Some(wgt::TextureUses::COLOR_TARGET)
+        );
+        assert_eq!(map_native_texture_uses(1 << 12), None);
+    }
+
+    #[test]
+    fn removed_vulkan_features_are_not_requested() {
+        for f in [
+            native::WGPUNativeFeature_VulkanGoogleDisplayTiming,
+            native::WGPUNativeFeature_VulkanExternalMemoryWin32,
+            native::WGPUNativeFeature_VulkanExternalMemoryFd,
+            native::WGPUNativeFeature_VulkanExternalMemoryDmaBuf,
+        ] {
+            assert_eq!(map_feature(f as native::WGPUFeatureName), None);
+        }
     }
 }
