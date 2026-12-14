@@ -228,16 +228,17 @@ wgpu-core/wgpu-types 31.0.1):
   ray tracing pipelines are not relayed by this packer yet. The 7 RT limits
   are WGPUNativeLimits fields.
 
-## 6. Unimplemented functions (call = contained error)
+## 6. Unimplemented functions
 
-These symbols are exported but raise `unimplemented!()` when called in
-v31.0.1.0 — do not call them from Kotlin. The panic is contained at the
-ABI boundary (§5): the call logs an error and returns the type's error
-value (`NULL`, `WGPUStatus_Error`, 0), never an abort. 3 stubs; the
-reasons are detailed in `ffi/src/unimplemented.rs`:
+None in v31.0.1.0: every function declared in webgpu.h and wgpu.h is
+implemented, and no exported symbol raises `unimplemented!()`. The WGSL
+language feature queries report the extensions naga implements
+(five with the default `wgsl` feature), including the free-members call
+for the returned array.
 
-wgpuInstanceGetWGSLLanguageFeatures, wgpuInstanceHasWGSLLanguageFeature,
-wgpuSupportedWGSLLanguageFeaturesFreeMembers.
+A stub coming back is caught twice: `tests/test_unimplemented.py` fails
+on any `unimplemented!()` body in `ffi/src`, and the header/symbol audit
+(`scripts/checks.py`) reports the declared/exported difference.
 
 Note:
 

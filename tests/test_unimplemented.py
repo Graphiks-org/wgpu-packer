@@ -1,10 +1,11 @@
-"""Exported unimplemented!() stubs must be documented in the GUIDE
-("Unimplemented functions" section) — no silent discrepancy.
+"""No exported `unimplemented!()` stub is left in ffi/src, and the GUIDE's
+"Unimplemented functions" section names none — no silent discrepancy.
 
-The scan covers all of ffi/src: not every stub lives in
+The scan covers all of ffi/src: not every stub lived in the former
 unimplemented.rs (historically 5 lived elsewhere, unnoticed by the
 GUIDE). A stub = an exported function whose body calls `unimplemented!()`
-up to the next exported function in the file.
+up to the next exported function in the file. Should one come back, it
+must be documented in the GUIDE, and the GUIDE must name no other.
 """
 import os
 import re
@@ -40,13 +41,17 @@ def guide_documented() -> set[str]:
 
 
 class Unimplemented(unittest.TestCase):
-    def test_every_stub_is_documented_in_guide(self):
+    def test_no_stub_is_left(self):
+        """Every function declared in the headers is implemented."""
         stubs = unimplemented_functions()
-        self.assertTrue(stubs, "no stub found? grep grammar needs review")
+        self.assertEqual(stubs, set(), f"`unimplemented!()` stubs in ffi/src: {sorted(stubs)}")
+
+    def test_stubs_and_guide_agree(self):
+        """Should a stub come back, it is documented in the GUIDE, and the
+        GUIDE names no implemented function as a stub."""
+        stubs = unimplemented_functions()
         missing = sorted(stubs - guide_documented())
         self.assertEqual(missing, [], f"stubs not documented in the GUIDE: {missing}")
-
-    def test_guide_lists_no_unknown_stub(self):
         self.assertEqual(sorted(guide_documented() - unimplemented_functions()), [])
 
 

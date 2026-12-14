@@ -371,8 +371,8 @@ fn device_request_buffer_map_and_lifecycle() {
 #[test]
 fn get_proc_address_and_instance_features() {
     unsafe {
-        // Every function declared in the headers is resolvable — including
-        // the documented stubs (resolving is not calling, cf. GUIDE §6).
+        // Every function declared in the headers is resolvable (resolving
+        // is not calling, cf. GUIDE §6).
         for name in [
             "wgpuCreateInstance",
             "wgpuBufferMapAsync",
@@ -2714,11 +2714,75 @@ fn null_handles_return_error_values_not_aborts() {
             wgpu_packer::wgpuDeviceGetLimits(std::ptr::null(), Some(&mut limits)),
             WGPUStatus_Error
         );
-        // Unimplemented stubs no longer abort either: contained + error value.
+        // A null instance and an unknown feature name: false, no panic.
+        without_contained_panics(|| {
+            assert_eq!(
+                wgpu_packer::wgpuInstanceHasWGSLLanguageFeature(std::ptr::null(), 0),
+                0
+            );
+        });
+    }
+}
+
+/// WGSL language feature queries come from naga's implemented extension
+/// list: with the `wgsl` feature, five names, each reported by
+/// HasWGSLLanguageFeature, while an extension naga does not implement is
+/// absent. The returned array is owned by the consumer and freed by
+/// FreeMembers; an empty struct frees nothing.
+#[test]
+fn wgsl_language_features_enumeration_and_free() {
+    unsafe {
+        let instance = common::make_instance();
+
+        let mut supported: WGPUSupportedWGSLLanguageFeatures = zeroed();
+        without_contained_panics(|| {
+            wgpu_packer::wgpuInstanceGetWGSLLanguageFeatures(instance, Some(&mut supported));
+        });
+        let expected: &[WGPUWGSLLanguageFeatureName] = if cfg!(feature = "wgsl") {
+            &[
+                WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures,
+                WGPUWGSLLanguageFeatureName_Packed4x8IntegerDotProduct,
+                WGPUWGSLLanguageFeatureName_PointerCompositeAccess,
+                WGPUWGSLLanguageFeatureName_ImmediateAddressSpace,
+                WGPUWGSLLanguageFeatureName_TextureAndSamplerLet,
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(supported.featureCount, expected.len());
+        if !expected.is_empty() {
+            assert!(!supported.features.is_null());
+        }
+        let listed = std::slice::from_raw_parts(supported.features, supported.featureCount);
+        for &feature in expected {
+            assert!(
+                listed.contains(&feature),
+                "{feature} must be listed (naga implements it)"
+            );
+            assert_eq!(
+                wgpu_packer::wgpuInstanceHasWGSLLanguageFeature(instance, feature),
+                1,
+                "feature {feature} is reported as supported"
+            );
+        }
+        // An extension naga recognizes but does not implement.
         assert_eq!(
-            wgpu_packer::wgpuInstanceHasWGSLLanguageFeature(std::ptr::null(), 0),
+            wgpu_packer::wgpuInstanceHasWGSLLanguageFeature(
+                instance,
+                WGPUWGSLLanguageFeatureName_UnrestrictedPointerParameters
+            ),
             0
         );
+
+        wgpu_packer::wgpuSupportedWGSLLanguageFeaturesFreeMembers(supported);
+
+        // A zeroed struct: nothing to free, no panic.
+        let empty: WGPUSupportedWGSLLanguageFeatures = zeroed();
+        without_contained_panics(|| {
+            wgpu_packer::wgpuSupportedWGSLLanguageFeaturesFreeMembers(empty);
+        });
+
+        common::release_instance(instance);
     }
 }
 
