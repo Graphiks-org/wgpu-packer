@@ -58,7 +58,7 @@ pub unsafe extern "C" fn wgpuCreateInstance(
         };
 
         Arc::into_raw(Arc::new(WGPUInstanceImpl {
-            context: Arc::new(Context::new("wgpu", instance_desc, None)),
+            instance: wgc::instance::Instance::new("wgpu", instance_desc, None),
             timed_wait_any,
             destroyed_devices: Mutex::default(),
         }))
@@ -205,7 +205,9 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
         std::ptr::null(),
         || {
 
-        let context = &instance.as_ref().expect("invalid instance").context;
+        let instance_ref = instance.as_ref().expect("invalid instance");
+        Arc::increment_strong_count(instance);
+        let instance_arc = Arc::from_raw(instance as *const WGPUInstanceImpl);
         let descriptor = descriptor.expect("invalid descriptor");
 
         let create_surface_params = follow_chain!(
@@ -219,10 +221,10 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
                 WGPUSType_SurfaceSourceSwapChainPanel => native::WGPUSurfaceSourceSwapChainPanel)
         );
 
-        let surface_id = match create_surface_params {
+        let surface = match create_surface_params {
             CreateSurfaceParams::Raw((rdh, rwh)) => {
-                match context.instance_create_surface(Some(rdh), rwh, None) {
-                    Ok(surface_id) => surface_id,
+                match instance_ref.instance.create_surface(Some(rdh), rwh) {
+                    Ok(surface) => surface,
                     // webgpu.h: the return is nullable — a backend surface
                     // creation failure is NULL, never a process abort.
                     Err(cause) => {
@@ -233,8 +235,8 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
             }
             #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
             CreateSurfaceParams::Metal(layer) => {
-                match context.instance_create_surface_metal(layer, None) {
-                    Ok(surface_id) => surface_id,
+                match instance_ref.instance.create_surface_metal(layer) {
+                    Ok(surface) => surface,
                     Err(cause) => {
                         log::error!("wgpuInstanceCreateSurface: {cause}");
                         return std::ptr::null_mut();
@@ -243,8 +245,11 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
             }
             #[cfg(all(target_os = "windows", feature = "dx12"))]
             CreateSurfaceParams::SwapChainPanel(panel) => {
-                match context.instance_create_surface_from_swap_chain_panel(panel, None) {
-                    Ok(surface_id) => surface_id,
+                match instance_ref
+                    .instance
+                    .create_surface_from_swap_chain_panel(panel)
+                {
+                    Ok(surface) => surface,
                     Err(cause) => {
                         log::error!("wgpuInstanceCreateSurface: {cause}");
                         return std::ptr::null_mut();
@@ -254,8 +259,8 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
         };
 
         Arc::into_raw(Arc::new(WGPUSurfaceImpl {
-            context: context.clone(),
-            id: surface_id,
+            inner: surface,
+            instance: instance_arc,
             data: Mutex::default(),
             has_surface_presented: Arc::default(),
         }))
@@ -297,7 +302,7 @@ pub(crate) fn maintain_destroyed_devices(instance: &WGPUInstanceImpl, fn_ident: 
         if device.device_lost.load(atomic::Ordering::SeqCst) {
             continue;
         }
-        match device.context.device_poll(device.id, wgt::PollType::Poll) {
+        match device.inner.poll(wgt::PollType::Poll) {
             Ok(_) => (),
             // A poll error is most often a device loss — a normal event
             // that the sink reports (like wgpuDevicePoll). The progression
@@ -322,9 +327,8 @@ pub unsafe extern "C" fn wgpuInstanceProcessEvents(instance: native::WGPUInstanc
         || {
 
         let instance = instance.as_ref().expect("invalid instance");
-        let context = &instance.context;
 
-        match context.poll_all_devices(false) {
+        match instance.instance.poll_all_devices(false) {
             Ok(_queue_empty) => (),
             // A poll error is most often a device loss — a normal event that
             // the lost device's own future reports through its sink. The
@@ -339,7 +343,7 @@ pub unsafe extern "C" fn wgpuInstanceProcessEvents(instance: native::WGPUInstanc
 
         // Delivery of the AllowProcessEvents callbacks completed during the poll
         // (the AllowSpontaneous ones are already fired at their completion).
-        future::sweep_process_events(context);
+        future::sweep_process_events(&instance.instance);
         },
     )
 }
@@ -356,9 +360,8 @@ pub unsafe extern "C" fn wgpuInstanceRequestAdapter(
         || {
 
         let instance_ref = instance.as_ref().expect("invalid instance");
-        let context = &instance_ref.context;
         if let Some(options) = options {
-            // wgt 30 has no feature_level on RequestAdapterOptions: Core and
+            // wgt has no feature_level on RequestAdapterOptions: Core and
             // Compatibility are both served by the same adapter query. An
             // out-of-range value is reported, not ignored silently.
             let level = options.featureLevel as u32;
@@ -380,7 +383,7 @@ pub unsafe extern "C" fn wgpuInstanceRequestAdapter(
         // Synchronous resolution on the wgc side: the future completes before the
         // return, the callback is delivered according to the mode (AllowSpontaneous → before return,
         // historical convention of this packer; GUIDE §5).
-        let future_id = future::register(context, callback_info.mode, Source::Cpu);
+        let future_id = future::register(&instance_ref.instance, callback_info.mode, Source::Cpu);
 
         let (desc, inputs) = match options {
             Some(options) => (
@@ -393,7 +396,10 @@ pub unsafe extern "C" fn wgpuInstanceRequestAdapter(
                         _ => wgt::PowerPreference::default(),
                     },
                     force_fallback_adapter: options.forceFallbackAdapter != 0,
-                    compatible_surface: options.compatibleSurface.as_ref().map(|surface| surface.id),
+                    compatible_surface: options
+                        .compatibleSurface
+                        .as_ref()
+                        .map(|surface| surface.inner.as_ref()),
                     // WGPURequestAdapterOptionsExtras: map the reported
                     // limits to a bucket (fingerprinting mitigation).
                     apply_limit_buckets: options
@@ -440,12 +446,11 @@ pub unsafe extern "C" fn wgpuInstanceRequestAdapter(
             None => (wgt::RequestAdapterOptions::default(), wgt::Backends::all()),
         };
 
-        match context.request_adapter(&desc, inputs, None) {
-            Ok(adapter_id) => {
+        match instance_ref.instance.request_adapter(&desc, inputs) {
+            Ok(adapter_inner) => {
                 let mut adapter = future::OwnedHandle::new(Arc::into_raw(Arc::new(
                     WGPUAdapterImpl {
-                        context: context.clone(),
-                        id: adapter_id,
+                        inner: adapter_inner,
                         instance: instance_arc.clone(),
                     },
                 )) as *mut WGPUAdapterImpl);
@@ -507,7 +512,6 @@ pub unsafe extern "C" fn wgpuInstanceEnumerateAdapters(
         || {
 
         let instance_ref = instance.as_ref().expect("invalid instance");
-        let context = &instance_ref.context;
         // Strong reference kept by each adapter so wgpuAdapterGetInstance can
         // hand it back; released with the adapter.
         Arc::increment_strong_count(instance);
@@ -520,26 +524,23 @@ pub unsafe extern "C" fn wgpuInstanceEnumerateAdapters(
             None => wgt::Backends::all(),
         };
 
-        let result = context.enumerate_adapters(inputs, false /* apply_limit_buckets */);
+        let result = instance_ref
+            .instance
+            .enumerate_adapters(inputs, false /* apply_limit_buckets */);
         let count = result.len();
 
         if !adapters.is_null() {
             let temp = std::slice::from_raw_parts_mut(adapters, count);
 
-            result.iter().enumerate().for_each(|(i, id)| {
+            result.into_iter().enumerate().for_each(|(i, inner)| {
                 // It's users responsibility to drop the adapters they
                 // don't need.
 
                 temp[i] = Arc::into_raw(Arc::new(WGPUAdapterImpl {
-                    context: context.clone(),
-                    id: *id,
+                    inner,
                     instance: instance_arc.clone(),
                 }));
             });
-        } else {
-            // Drop all the adapters when only counting length.
-
-            result.iter().for_each(|id| context.adapter_drop(*id));
         }
 
         count
@@ -564,7 +565,6 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
         || {
 
         let instance = instance.as_ref().expect("invalid instance");
-        let context = &instance.context;
 
         if future_count == 0 {
             // webgpu.h: (0 futures, timeout 0) is the documented equivalent of
@@ -576,7 +576,7 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
                 );
                 return native::WGPUWaitStatus_Error;
             }
-            match context.poll_all_devices(false) {
+            match instance.instance.poll_all_devices(false) {
                 Ok(_queue_empty) => (),
                 Err(cause) => {
                     log::error!("wgpuInstanceWaitAny: {cause}");
@@ -587,7 +587,7 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
             // equivalent): the raw-destroyed handles are maintained before
             // the sweep.
             maintain_destroyed_devices(instance, "wgpuInstanceWaitAny");
-            future::sweep_process_events(context);
+            future::sweep_process_events(&instance.instance);
             return native::WGPUWaitStatus_Success;
         }
 
@@ -600,7 +600,7 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
 
         // Side-effect-free validation: non-null ids, no duplicates, known and
         // owned by this instance (an already delivered future is unknown).
-        let sources = match future::wait_set_sources(context, &ids) {
+        let sources = match future::wait_set_sources(&instance.instance, &ids) {
             Some(sources) => sources,
             None => {
                 log::error!(
@@ -659,7 +659,7 @@ pub unsafe extern "C" fn wgpuInstanceWaitAny(
                 // maintained inside it too, so a loss delivered there
                 // counts as a completion of this wait.
                 let (poll, notified) = future::run_in_wait_scope(|| {
-                    let poll = context.poll_all_devices(false);
+                    let poll = instance.instance.poll_all_devices(false);
                     maintain_destroyed_devices(instance, "wgpuInstanceWaitAny");
                     poll
                 });
@@ -753,9 +753,17 @@ pub unsafe extern "C" fn wgpuGenerateReport(
         (),
         || {
 
-        let context = &instance.as_ref().expect("invalid instance").context;
+        let _ = instance.as_ref().expect("invalid instance");
         let native_report = native_report.expect("invalid return pointer \"native_report\"");
-        conv::write_global_report(native_report, &context.generate_report());
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "wgpuGenerateReport: wgpu-core 31 removed hub/registry reports; \
+                 returning zeroed report — use wgpuDeviceGetInternalCounters or \
+                 wgpuDeviceGetAllocatorReport instead"
+            );
+        });
+        *native_report = std::mem::zeroed();
         },
     )
 }
