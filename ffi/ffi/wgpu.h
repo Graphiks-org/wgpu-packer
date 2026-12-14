@@ -63,6 +63,10 @@ typedef enum WGPUNativeSType
     WGPUSType_VulkanBackendOptionsExtras = 0x00030018,
     /** Identifies @ref WGPUDx12BackendOptionsExtras. */
     WGPUSType_Dx12BackendOptionsExtras = 0x00030019,
+    /** Identifies @ref WGPUAccelerationStructureBindingLayout. */
+    WGPUSType_AccelerationStructureBindingLayout = 0x0003001A,
+    /** Identifies @ref WGPUAccelerationStructureBindingEntry. */
+    WGPUSType_AccelerationStructureBindingEntry = 0x0003001B,
     WGPUNativeSType_Force32 = 0x7FFFFFFF
 } WGPUNativeSType;
 
@@ -2244,6 +2248,50 @@ WGPU_EXPORT void wgpuRenderPassEncoderMultiDrawMeshTasksIndirectCount(WGPURender
 typedef struct WGPUBlasImpl *WGPUBlas;
 /** Opaque top-level acceleration structure handle. */
 typedef struct WGPUTlasImpl *WGPUTlas;
+
+/**
+ * Chained in @ref WGPUBindGroupLayoutEntry: an acceleration structure
+ * binding (a TLAS bound to a shader stage). Requires the experimental
+ * opt-in and the RayQuery feature on the device.
+ */
+typedef struct WGPUAccelerationStructureBindingLayout {
+    WGPUChainedStruct chain;
+    /** The bound TLAS must be created with
+     * @ref WGPUNativeAsFlags_AllowRayHitVertexReturn. */
+    WGPUBool vertexReturn;
+} WGPUAccelerationStructureBindingLayout;
+
+/**
+ * Chained in @ref WGPUBindGroupEntry: the TLAS bound to an acceleration
+ * structure binding. A TLAS array when tlasCount is not 0, else the single
+ * @ref tlas.
+ */
+typedef struct WGPUAccelerationStructureBindingEntry {
+    WGPUChainedStruct chain;
+    WGPU_NULLABLE WGPUTlas tlas;
+    WGPUTlas const * tlases;
+    size_t tlasCount;
+} WGPUAccelerationStructureBindingEntry;
+
+/**
+ * Whether the adapter can reorder ray-tracing shader invocations (better
+ * ray coherence). Requires @ref WGPUNativeFeature_RayTracingInvocationReorder.
+ */
+typedef enum WGPURayTracingInvocationReorderMode {
+    WGPURayTracingInvocationReorderMode_None = 0,
+    WGPURayTracingInvocationReorderMode_Reorder = 1,
+    WGPURayTracingInvocationReorderMode_Force32 = 0x7FFFFFFF
+} WGPURayTracingInvocationReorderMode;
+
+WGPU_EXPORT WGPURayTracingInvocationReorderMode wgpuAdapterGetRayTracingInvocationReorderMode(WGPUAdapter adapter) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * Compacts a built BLAS into a new, smaller one. The source BLAS must have
+ * been created with @ref WGPUNativeAsFlags_AllowCompaction and built, and
+ * its compacted size known (@ref wgpuBlasPrepareCompactAsync). NULL when
+ * the compaction failed: the cause goes to the device error handler.
+ */
+WGPU_EXPORT WGPU_NULLABLE WGPUBlas wgpuQueueCompactBlas(WGPUQueue queue, WGPUBlas blas) WGPU_FUNCTION_ATTRIBUTE;
 
 /** wgpu-types' AccelerationStructureFlags, bit for bit. */
 typedef enum WGPUNativeAsFlags {

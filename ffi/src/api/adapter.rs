@@ -467,6 +467,29 @@ pub unsafe extern "C" fn wgpuAdapterGetDownlevelCapabilities(
     )
 }
 
+/// Whether the adapter can reorder ray-tracing shader invocations
+/// (wgpu-types' RayTracingInvocationReorderMode).
+#[no_mangle]
+pub unsafe extern "C" fn wgpuAdapterGetRayTracingInvocationReorderMode(
+    adapter: native::WGPUAdapter,
+) -> native::WGPURayTracingInvocationReorderMode {
+    crate::ffi_utils::contain_entry(
+        "wgpuAdapterGetRayTracingInvocationReorderMode",
+        native::WGPURayTracingInvocationReorderMode_None,
+        || {
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        match adapter.inner.ray_tracing_invocation_reorder_mode() {
+            wgt::RayTracingInvocationReorderMode::None => {
+                native::WGPURayTracingInvocationReorderMode_None
+            }
+            wgt::RayTracingInvocationReorderMode::Reorder => {
+                native::WGPURayTracingInvocationReorderMode_Reorder
+            }
+        }
+        },
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wgpuAdapterGetPresentationTimestamp(
     adapter: native::WGPUAdapter,

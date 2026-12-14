@@ -156,6 +156,9 @@ pub struct WGPUQuerySetImpl {
 
 pub struct WGPUQueueImpl {
     pub(crate) queue: Arc<WGPUQueueHandle>,
+    /// The device's error sink: the entry points that get an error back
+    /// from wgpu-core instead of a routed one (compact_blas) report here.
+    pub(crate) error_sink: ErrorSink,
 }
 
 pub struct WGPURenderBundleImpl {

@@ -1948,7 +1948,35 @@ pub fn map_bind_group_entry<'a>(
     entry: &'a native::WGPUBindGroupEntry,
     extras: Option<&native::WGPUBindGroupEntryExtras>,
     external: Option<&native::WGPUExternalTextureBindingEntry>,
+    acceleration_structure: Option<&native::WGPUAccelerationStructureBindingEntry>,
 ) -> wgc::binding_model::BindGroupEntry<'a> {
+    // WGPUAccelerationStructureBindingEntry chain: the TLAS, or a TLAS
+    // array when tlasCount is not 0.
+    if let Some(acceleration_structure) = acceleration_structure {
+        let resource = if acceleration_structure.tlasCount > 0 {
+            let tlases = make_slice(
+                acceleration_structure.tlases,
+                acceleration_structure.tlasCount,
+            )
+            .iter()
+            .map(|tlas| {
+                unsafe { tlas.as_ref() }
+                    .expect("invalid TLAS in an acceleration structure binding entry")
+                    .inner
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+            wgc::binding_model::BindingResource::AccelerationStructureArray(Cow::Owned(tlases))
+        } else {
+            let tlas = unsafe { acceleration_structure.tlas.as_ref() }
+                .expect("an acceleration structure binding needs a TLAS or a TLAS array");
+            wgc::binding_model::BindingResource::AccelerationStructure(tlas.inner.clone())
+        };
+        return wgc::binding_model::BindGroupEntry {
+            binding: entry.binding,
+            resource,
+        };
+    }
     // Standard WGPUExternalTextureBindingEntry chain: the native video path.
     if let Some(handle) = external.and_then(|external| unsafe { external.externalTexture.as_ref() }) {
         return wgc::binding_model::BindGroupEntry {
@@ -2041,7 +2069,20 @@ pub fn map_bind_group_layout_entry(
     entry: &native::WGPUBindGroupLayoutEntry,
     extras: Option<&native::WGPUBindGroupLayoutEntryExtras>,
     external: Option<&native::WGPUExternalTextureBindingLayout>,
+    acceleration_structure: Option<&native::WGPUAccelerationStructureBindingLayout>,
 ) -> wgt::BindGroupLayoutEntry {
+    // WGPUAccelerationStructureBindingLayout chain: a TLAS binding.
+    if let Some(acceleration_structure) = acceleration_structure {
+        return wgt::BindGroupLayoutEntry {
+            binding: entry.binding,
+            visibility: map_shader_stage_flags(entry.visibility)
+                .expect("invalid visibility for an acceleration structure binding layout"),
+            ty: wgt::BindingType::AccelerationStructure {
+                vertex_return: acceleration_structure.vertexReturn != 0,
+            },
+            count: None,
+        };
+    }
     // Standard WGPUExternalTextureBindingLayout chain: the native video path.
     if external.is_some() {
         return wgt::BindGroupLayoutEntry {
@@ -3209,6 +3250,40 @@ mod tests {
         assert!(desc.backend_options.dx12.agility_sdk.is_none());
     }
 
+    /// The acceleration structure chain of a bind group layout entry maps to
+    /// wgpu-types' acceleration structure binding type.
+    #[test]
+    fn acceleration_structure_binding_layout_is_mapped() {
+        let mut entry: native::WGPUBindGroupLayoutEntry = unsafe { std::mem::zeroed() };
+        entry.binding = 3;
+        entry.visibility = native::WGPUShaderStage_Compute;
+
+        let layout = native::WGPUAccelerationStructureBindingLayout {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_AccelerationStructureBindingLayout,
+            },
+            vertexReturn: 1,
+        };
+        let mapped = map_bind_group_layout_entry(&entry, None, None, Some(&layout));
+        assert_eq!(
+            mapped.ty,
+            wgt::BindingType::AccelerationStructure { vertex_return: true }
+        );
+        assert_eq!(mapped.binding, 3);
+        assert_eq!(mapped.visibility, wgt::ShaderStages::COMPUTE);
+        assert_eq!(mapped.count, None);
+
+        let layout = native::WGPUAccelerationStructureBindingLayout {
+            vertexReturn: 0,
+            ..layout
+        };
+        assert_eq!(
+            map_bind_group_layout_entry(&entry, None, None, Some(&layout)).ty,
+            wgt::BindingType::AccelerationStructure { vertex_return: false }
+        );
+    }
+
     #[test]
     fn bind_group_layout_view_dimension_undefined_defaults_2d() {
         // viewDimension Undefined "defaults to 2D" (webgpu.h,
@@ -3216,7 +3291,7 @@ mod tests {
         let mut entry: native::WGPUBindGroupLayoutEntry = unsafe { std::mem::zeroed() };
         entry.binding = 0;
         entry.texture.sampleType = native::WGPUTextureSampleType_Float;
-        match map_bind_group_layout_entry(&entry, None, None).ty {
+        match map_bind_group_layout_entry(&entry, None, None, None).ty {
             wgt::BindingType::Texture { view_dimension, .. } => {
                 assert_eq!(view_dimension, wgt::TextureViewDimension::D2);
             }
@@ -3227,7 +3302,7 @@ mod tests {
         entry.binding = 0;
         entry.storageTexture.access = native::WGPUStorageTextureAccess_WriteOnly;
         entry.storageTexture.format = native::WGPUTextureFormat_RGBA8Unorm;
-        match map_bind_group_layout_entry(&entry, None, None).ty {
+        match map_bind_group_layout_entry(&entry, None, None, None).ty {
             wgt::BindingType::StorageTexture { view_dimension, .. } => {
                 assert_eq!(view_dimension, wgt::TextureViewDimension::D2);
             }
@@ -3244,7 +3319,7 @@ mod tests {
         entry.buffer.type_ = native::WGPUBufferBindingType_Uniform;
         entry.bindingArraySize = 4;
         assert_eq!(
-            map_bind_group_layout_entry(&entry, None, None).count,
+            map_bind_group_layout_entry(&entry, None, None, None).count,
             std::num::NonZeroU32::new(4)
         );
     }

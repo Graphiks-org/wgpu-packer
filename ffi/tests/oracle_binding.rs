@@ -1561,7 +1561,7 @@ fn texture_view_swizzle_with_the_feature_is_accepted() {
             return;
         };
 
-        let mut feature = WGPUFeatureName_TextureComponentSwizzle;
+        let feature = WGPUFeatureName_TextureComponentSwizzle;
         let mut fdesc = zeroed::<WGPUDeviceDescriptor>();
         fdesc.requiredFeatures = &feature;
         fdesc.requiredFeatureCount = 1;
@@ -3259,6 +3259,166 @@ fn surface_capabilities_color_spaces_free_members_safe() {
         });
         assert_eq!(status, WGPUStatus_Error);
         assert_eq!(panics.len(), 1, "a null surface is refused, not dereferenced");
+    }
+}
+
+/// The ray-tracing queries of wgpu 31 are entry points of their own: the
+/// adapter's invocation reorder mode is one of the two enumerators, and a
+/// compaction asked on a null queue is refused (NULL, no abort).
+#[test]
+fn ray_tracing_reorder_mode_and_compact_blas_smoke() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let mode = wgpu_packer::wgpuAdapterGetRayTracingInvocationReorderMode(adapter);
+        assert!(
+            mode == WGPURayTracingInvocationReorderMode_None
+                || mode == WGPURayTracingInvocationReorderMode_Reorder,
+            "an enumerator of the header: {mode}"
+        );
+
+        let (compacted, panics) =
+            contained_panics(|| wgpu_packer::wgpuQueueCompactBlas(std::ptr::null(), std::ptr::null()));
+        assert!(compacted.is_null());
+        assert_eq!(panics.len(), 1, "a null queue is refused, not dereferenced");
+
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// The acceleration structure chains of the bind group layout and entry are
+/// relayed: on an adapter with ray queries, a TLAS binds alone and as an
+/// array, with nothing reported; without any TLAS the bind group is not
+/// created. Skipped without such an adapter.
+#[test]
+fn tlas_bind_group_chain_binds_one_or_many() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let adapter = adapters.iter().copied().find(|&adapter| {
+            wgpu_packer::wgpuAdapterHasFeature(adapter, WGPUNativeFeature_RayQuery) == 1
+        });
+        let Some(adapter) = adapter else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        // A TLAS needs the ray-tracing limits on the device: request the
+        // adapter's TLAS instance count through the native limits chain.
+        let mut adapter_native = zeroed::<WGPUNativeLimits>();
+        adapter_native.chain.sType = WGPUSType_NativeLimits;
+        let mut required = zeroed::<WGPULimits>();
+        required.nextInChain = &mut adapter_native.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut required)),
+            WGPUStatus_Success
+        );
+        // The TLAS and its bindings need the ray-tracing limits on the
+        // device: the adapter's limits are requested back, chain included.
+        if adapter_native.maxTlasInstanceCount < 4
+            || adapter_native.maxAccelerationStructuresPerShaderStage < 1
+        {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        }
+        // An array of two TLAS needs two elements per stage.
+        let array_supported =
+            adapter_native.maxBindingArrayAccelerationStructureElementsPerShaderStage >= 2;
+
+        // The experimental opt-in and the RayQuery feature.
+        let mut experimental = zeroed::<WGPUExperimentalFeaturesExtras>();
+        experimental.chain.sType = WGPUSType_ExperimentalFeaturesExtras;
+        experimental.enabled = 1;
+        let feature = WGPUNativeFeature_RayQuery;
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.nextInChain = &mut experimental.chain;
+        ddesc.requiredFeatures = &feature;
+        ddesc.requiredFeatureCount = 1;
+        ddesc.requiredLimits = &required;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+        assert!(!device.is_null());
+
+        // Two TLAS handles.
+        let mut tdesc = zeroed::<WGPUTlasDescriptor>();
+        tdesc.maxInstances = 4;
+        let tlas = wgpu_packer::wgpuDeviceCreateTlas(device, Some(&tdesc));
+        let tlas2 = wgpu_packer::wgpuDeviceCreateTlas(device, Some(&tdesc));
+        assert!(!tlas.is_null() && !tlas2.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // The layout: one acceleration structure binding, visible to compute.
+        let mut as_layout = zeroed::<WGPUAccelerationStructureBindingLayout>();
+        as_layout.chain.sType = WGPUSType_AccelerationStructureBindingLayout;
+        let mut lentry = zeroed::<WGPUBindGroupLayoutEntry>();
+        lentry.binding = 0;
+        lentry.visibility = WGPUShaderStage_Compute;
+        lentry.nextInChain = &mut as_layout.chain;
+        let mut ldesc = zeroed::<WGPUBindGroupLayoutDescriptor>();
+        ldesc.entries = &lentry;
+        ldesc.entryCount = 1;
+        let layout = wgpu_packer::wgpuDeviceCreateBindGroupLayout(device, Some(&ldesc));
+        assert!(!layout.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // One bind group per acceleration structure entry chain given.
+        let bind_tlas = |as_chain: *mut WGPUChainedStruct| {
+            let mut bentry = zeroed::<WGPUBindGroupEntry>();
+            bentry.binding = 0;
+            bentry.nextInChain = as_chain;
+            let mut bdesc = zeroed::<WGPUBindGroupDescriptor>();
+            bdesc.layout = layout;
+            bdesc.entries = &bentry;
+            bdesc.entryCount = 1;
+            wgpu_packer::wgpuDeviceCreateBindGroup(device, Some(&bdesc))
+        };
+
+        // One TLAS.
+        let mut as_entry = zeroed::<WGPUAccelerationStructureBindingEntry>();
+        as_entry.chain.sType = WGPUSType_AccelerationStructureBindingEntry;
+        as_entry.tlas = tlas;
+        let bind_group = bind_tlas(&mut as_entry.chain);
+        assert!(!bind_group.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "one TLAS binds: {}", errors.describe());
+        wgpu_packer::wgpuBindGroupRelease(bind_group);
+
+        // An array of two, when the adapter allows two per stage.
+        if array_supported {
+            let tlases = [tlas, tlas2];
+            let mut as_array = zeroed::<WGPUAccelerationStructureBindingEntry>();
+            as_array.chain.sType = WGPUSType_AccelerationStructureBindingEntry;
+            as_array.tlases = tlases.as_ptr();
+            as_array.tlasCount = tlases.len();
+            let bind_group = bind_tlas(&mut as_array.chain);
+            assert!(!bind_group.is_null(), "{}", errors.describe());
+            assert_eq!(errors.count(), 0, "a TLAS array binds: {}", errors.describe());
+            wgpu_packer::wgpuBindGroupRelease(bind_group);
+        }
+
+        // No TLAS at all: refused packer-side (contained), no abort.
+        let tlases_bare = [tlas, tlas2];
+        let mut as_bare = zeroed::<WGPUAccelerationStructureBindingEntry>();
+        as_bare.chain.sType = WGPUSType_AccelerationStructureBindingEntry;
+        as_bare.tlases = tlases_bare.as_ptr();
+        as_bare.tlasCount = 0;
+        let (refused, panics) = contained_panics(|| bind_tlas(&mut as_bare.chain));
+        assert!(refused.is_null());
+        assert_eq!(panics.len(), 1, "a binding without any TLAS is refused");
+
+        wgpu_packer::wgpuBindGroupLayoutRelease(layout);
+        wgpu_packer::wgpuTlasRelease(tlas2);
+        wgpu_packer::wgpuTlasRelease(tlas);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
     }
 }
 

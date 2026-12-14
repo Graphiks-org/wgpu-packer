@@ -118,6 +118,28 @@ pub unsafe extern "C" fn wgpuDeviceCreateBlas(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wgpuQueueCompactBlas(
+    queue: native::WGPUQueue,
+    blas: native::WGPUBlas,
+) -> native::WGPUBlas {
+    crate::ffi_utils::contain_entry("wgpuQueueCompactBlas", std::ptr::null_mut(), || {
+        let queue = queue.as_ref().expect("invalid queue");
+        let blas = blas.as_ref().expect("invalid blas");
+
+        // wgpu-core returns the error instead of routing it: the packer
+        // keeps the C contract of the nullable return, and reports.
+        let (compacted, error) = queue.queue.inner.compact_blas(&blas.inner);
+        match error {
+            None => Arc::into_raw(Arc::new(WGPUBlasImpl { inner: compacted })),
+            Some(cause) => {
+                handle_error(&queue.error_sink, cause, None, "wgpuQueueCompactBlas");
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wgpuDeviceCreateTlas(
     device: native::WGPUDevice,
     descriptor: Option<&native::WGPUTlasDescriptor>,

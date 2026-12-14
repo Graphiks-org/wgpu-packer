@@ -46,7 +46,8 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroup(
             .map(|entry| {
                 follow_chain!(map_bind_group_entry((entry),
                     WGPUSType_BindGroupEntryExtras => native::WGPUBindGroupEntryExtras,
-                    WGPUSType_ExternalTextureBindingEntry => native::WGPUExternalTextureBindingEntry)
+                    WGPUSType_ExternalTextureBindingEntry => native::WGPUExternalTextureBindingEntry,
+                    WGPUSType_AccelerationStructureBindingEntry => native::WGPUAccelerationStructureBindingEntry)
                 )
             })
             .collect::<Vec<_>>();
@@ -89,7 +90,8 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroupLayout(
             .map(|entry| {
                 follow_chain!(map_bind_group_layout_entry((entry),
                     WGPUSType_BindGroupLayoutEntryExtras => native::WGPUBindGroupLayoutEntryExtras,
-                    WGPUSType_ExternalTextureBindingLayout => native::WGPUExternalTextureBindingLayout)
+                    WGPUSType_ExternalTextureBindingLayout => native::WGPUExternalTextureBindingLayout,
+                    WGPUSType_AccelerationStructureBindingLayout => native::WGPUAccelerationStructureBindingLayout)
                 )
             })
             .collect::<Vec<_>>();
@@ -1305,10 +1307,13 @@ pub unsafe extern "C" fn wgpuDeviceGetQueue(device: native::WGPUDevice) -> nativ
 
         let queue = {
             let device = device.as_ref().expect("invalid device");
-            &device.queue
+            (device.queue.clone(), device.error_sink.clone())
         };
 
-        Arc::into_raw(Arc::new(WGPUQueueImpl { queue: queue.clone() }))
+        Arc::into_raw(Arc::new(WGPUQueueImpl {
+            queue: queue.0,
+            error_sink: queue.1,
+        }))
         },
     )
 }

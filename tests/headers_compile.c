@@ -82,6 +82,23 @@ void wgpu_headers_compile_probe(void) {
     instance_desc.nextInChain = &dx12_options.chain;
     (void)instance_desc;
 
+    /* The acceleration structure binding chains and the ray-tracing queries. */
+    WGPUTlas tlases[2] = {NULL, NULL};
+    WGPUAccelerationStructureBindingLayout as_layout;
+    as_layout.chain.next = NULL;
+    as_layout.chain.sType = (WGPUSType)WGPUSType_AccelerationStructureBindingLayout;
+    as_layout.vertexReturn = WGPU_FALSE;
+    WGPUAccelerationStructureBindingEntry as_entry;
+    as_entry.chain.next = NULL;
+    as_entry.chain.sType = (WGPUSType)WGPUSType_AccelerationStructureBindingEntry;
+    as_entry.tlas = NULL;
+    as_entry.tlases = tlases;
+    as_entry.tlasCount = 2;
+    (void)as_layout; (void)as_entry;
+    WGPURayTracingInvocationReorderMode reorder = wgpuAdapterGetRayTracingInvocationReorderMode(NULL);
+    (void)reorder;
+    (void)wgpuQueueCompactBlas(NULL, NULL);
+
     WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
                                | WGPUNativeBufferUsage_TlasInput;
     WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task
