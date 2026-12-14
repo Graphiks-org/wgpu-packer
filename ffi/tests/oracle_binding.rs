@@ -2055,6 +2055,105 @@ fn render_bundle_encoder_creation_error_reports_once() {
     }
 }
 
+/// CompatibilityModeLimits (4 per-stage storage limits) round-trips through
+/// adapter GetLimits -> requestDevice -> device GetLimits, alongside a
+/// non-empty defaultQueue.label.
+#[test]
+fn compatibility_mode_limits_get_and_request_device() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        let mut compat_out = zeroed::<WGPUCompatibilityModeLimits>();
+        compat_out.chain.sType = WGPUSType_CompatibilityModeLimits;
+        compat_out.maxStorageBuffersInVertexStage = WGPU_LIMIT_U32_UNDEFINED;
+        compat_out.maxStorageTexturesInVertexStage = WGPU_LIMIT_U32_UNDEFINED;
+        compat_out.maxStorageBuffersInFragmentStage = WGPU_LIMIT_U32_UNDEFINED;
+        compat_out.maxStorageTexturesInFragmentStage = WGPU_LIMIT_U32_UNDEFINED;
+
+        let mut adapter_limits = zeroed::<WGPULimits>();
+        adapter_limits.nextInChain = &mut compat_out.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut adapter_limits)),
+            WGPUStatus_Success
+        );
+        assert_ne!(compat_out.maxStorageBuffersInVertexStage, WGPU_LIMIT_U32_UNDEFINED);
+        assert_ne!(compat_out.maxStorageTexturesInVertexStage, WGPU_LIMIT_U32_UNDEFINED);
+        assert_ne!(compat_out.maxStorageBuffersInFragmentStage, WGPU_LIMIT_U32_UNDEFINED);
+        assert_ne!(compat_out.maxStorageTexturesInFragmentStage, WGPU_LIMIT_U32_UNDEFINED);
+
+        unsafe extern "C" fn on_device(
+            status: WGPURequestDeviceStatus,
+            device: WGPUDevice,
+            _message: WGPUStringView,
+            userdata1: *mut core::ffi::c_void,
+            userdata2: *mut core::ffi::c_void,
+        ) {
+            *(userdata1 as *mut usize) = status as usize;
+            *(userdata2 as *mut usize) = device as usize;
+        }
+        unsafe extern "C" fn on_uncaptured(
+            _d: *const WGPUDevice,
+            _t: WGPUErrorType,
+            _m: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+        }
+
+        let mut status_slot: usize = usize::MAX;
+        let mut device_slot: usize = 0;
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.requiredLimits = &adapter_limits;
+        ddesc.defaultQueue.label = sv(b"test-queue");
+        ddesc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured);
+        ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+        let mut cb = zeroed::<WGPURequestDeviceCallbackInfo>();
+        cb.mode = WGPUCallbackMode_AllowSpontaneous;
+        cb.callback = Some(on_device);
+        cb.userdata1 = &mut status_slot as *mut usize as *mut core::ffi::c_void;
+        cb.userdata2 = &mut device_slot as *mut usize as *mut core::ffi::c_void;
+        wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&ddesc), cb);
+        assert_eq!(status_slot, WGPURequestDeviceStatus_Success as usize);
+        let device = device_slot as WGPUDevice;
+        assert!(!device.is_null());
+
+        let mut dev_compat = zeroed::<WGPUCompatibilityModeLimits>();
+        dev_compat.chain.sType = WGPUSType_CompatibilityModeLimits;
+        let mut dev_limits = zeroed::<WGPULimits>();
+        dev_limits.nextInChain = &mut dev_compat.chain;
+        assert_eq!(
+            wgpu_packer::wgpuDeviceGetLimits(device, Some(&mut dev_limits)),
+            WGPUStatus_Success
+        );
+        assert_eq!(
+            dev_compat.maxStorageBuffersInVertexStage,
+            compat_out.maxStorageBuffersInVertexStage
+        );
+        assert_eq!(
+            dev_compat.maxStorageTexturesInVertexStage,
+            compat_out.maxStorageTexturesInVertexStage
+        );
+        assert_eq!(
+            dev_compat.maxStorageBuffersInFragmentStage,
+            compat_out.maxStorageBuffersInFragmentStage
+        );
+        assert_eq!(
+            dev_compat.maxStorageTexturesInFragmentStage,
+            compat_out.maxStorageTexturesInFragmentStage
+        );
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// A `WGPUFutureWaitInfo` array is reusable across WaitAny calls: an entry
 /// that did not complete must be reset to 0 — a stale 1 from a previous
 /// call would report a completion that did not happen.

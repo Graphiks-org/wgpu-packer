@@ -376,13 +376,6 @@ map_enum!(
     AutoFinish
 );
 
-/// The compatibility-profile per-stage storage limits the engine cannot
-/// honour: wgpu-types has no matching `Limits` fields, so chaining this
-/// struct would silently drop every value. The chain is rejected with the
-/// request's error status instead (see `map_device_descriptor`).
-const COMPATIBILITY_MODE_LIMITS_STYPE: native::WGPUSType =
-    native::WGPUSType_CompatibilityModeLimits;
-
 /// Maps the DX12 shader-model cap. `WGPUDxcMaxShaderModel_Force32` and any
 /// value above V6_9 leave the choice to wgpu (the default token).
 fn map_dxc_max_shader_model(value: native::WGPUDxcMaxShaderModel) -> wgt::ForceShaderModelToken {
@@ -537,30 +530,6 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
     extras: Option<&native::WGPUDeviceExtras>,
     experimental_extras: Option<&native::WGPUExperimentalFeaturesExtras>,
 ) -> Result<(wgt::DeviceDescriptor<wgc::Label<'a>>, Option<UncapturedErrorCallback>), String> {
-    // wgpu-types has no compatibility-profile limit fields, so a caller that
-    // chains WGPUCompatibilityModeLimits would believe the per-stage storage
-    // limits are enforced when they would be silently dropped. The engine
-    // cannot honour the chain, so the request is rejected with an error
-    // result instead of ignoring it — and instead of panicking: a contained
-    // panic on the request path would leave the caller's callback unsettled.
-    if let Some(compat) = unsafe { des.requiredLimits.as_ref() }.and_then(|limits| unsafe {
-        crate::utils::chain_entry::<native::WGPUCompatibilityModeLimits>(
-            limits.nextInChain,
-            COMPATIBILITY_MODE_LIMITS_STYPE,
-        )
-    }) {
-        return Err(format!(
-            "WGPUCompatibilityModeLimits is not supported by this packer: \
-             maxStorageBuffersInVertexStage={}, maxStorageTexturesInVertexStage={}, \
-             maxStorageBuffersInFragmentStage={}, maxStorageTexturesInFragmentStage={} \
-             cannot be enforced and would be silently ignored. Drop the chain from \
-             WGPULimits.nextInChain and request the supported limits instead.",
-            compat.maxStorageBuffersInVertexStage,
-            compat.maxStorageTexturesInVertexStage,
-            compat.maxStorageBuffersInFragmentStage,
-            compat.maxStorageTexturesInFragmentStage,
-        ));
-    }
     Ok((
         wgt::DeviceDescriptor {
             label: string_view_into_label(des.label),
@@ -569,12 +538,11 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 des.requiredFeatureCount,
             )),
             required_limits: match unsafe { des.requiredLimits.as_ref() } {
-                // The CompatibilityModeLimits chain was rejected above; what
-                // remains here maps through follow_chain (NativeLimits only).
                 Some(required_limits) => unsafe {
                     follow_chain!(
                         map_required_limits((required_limits, base_limits),
-                        WGPUSType_NativeLimits => native::WGPUNativeLimits)
+                        WGPUSType_NativeLimits => native::WGPUNativeLimits,
+                        WGPUSType_CompatibilityModeLimits => native::WGPUCompatibilityModeLimits)
                     )
                 },
                 None => base_limits,
@@ -611,7 +579,9 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 },
                 _ => wgt::ExperimentalFeatures::disabled(),
             },
-            default_queue: wgt::QueueDescriptor { label: None },
+            default_queue: wgt::QueueDescriptor {
+                label: string_view_into_label(des.defaultQueue.label),
+            },
         },
         match des.uncapturedErrorCallbackInfo.callback {
             None => None,
@@ -686,38 +656,64 @@ pub fn write_limits_struct(wgt_limits: wgt::Limits, limits: &mut native::WGPULim
     limits.maxComputeWorkgroupsPerDimension = wgt_limits.max_compute_workgroups_per_dimension;
     limits.maxImmediateSize = wgt_limits.max_immediate_size;
 
-    if let Some(native::WGPUChainedStruct {
-        sType: native::WGPUSType_NativeLimits,
-        ..
-    }) = unsafe { limits.nextInChain.as_ref() }
-    {
-        unsafe {
-            let native_limits = std::mem::transmute::<
-                *mut native::WGPUChainedStruct,
-                *mut native::WGPUNativeLimits,
-            >(limits.nextInChain);
-            (*native_limits).maxNonSamplerBindings = wgt_limits.max_non_sampler_bindings;
-            (*native_limits).maxBindingArrayElementsPerShaderStage =
-                wgt_limits.max_binding_array_elements_per_shader_stage;
-            (*native_limits).maxBindingArraySamplerElementsPerShaderStage =
-                wgt_limits.max_binding_array_sampler_elements_per_shader_stage;
-            (*native_limits).maxMultiviewViewCount = wgt_limits.max_multiview_view_count;
-            (*native_limits).maxTaskWorkgroupTotalCount = wgt_limits.max_task_workgroup_total_count;
-            (*native_limits).maxTaskWorkgroupsPerDimension = wgt_limits.max_task_workgroups_per_dimension;
-            (*native_limits).maxMeshWorkgroupTotalCount = wgt_limits.max_mesh_workgroup_total_count;
-            (*native_limits).maxMeshWorkgroupsPerDimension = wgt_limits.max_mesh_workgroups_per_dimension;
-            (*native_limits).maxTaskInvocationsPerWorkgroup = wgt_limits.max_task_invocations_per_workgroup;
-            (*native_limits).maxTaskInvocationsPerDimension = wgt_limits.max_task_invocations_per_dimension;
-            (*native_limits).maxMeshInvocationsPerWorkgroup = wgt_limits.max_mesh_invocations_per_workgroup;
-            (*native_limits).maxMeshInvocationsPerDimension = wgt_limits.max_mesh_invocations_per_dimension;
-            (*native_limits).maxTaskPayloadSize = wgt_limits.max_task_payload_size;
-            (*native_limits).maxMeshOutputVertices = wgt_limits.max_mesh_output_vertices;
-            (*native_limits).maxMeshOutputPrimitives = wgt_limits.max_mesh_output_primitives;
-            (*native_limits).maxMeshOutputLayers = wgt_limits.max_mesh_output_layers;
-            (*native_limits).maxMeshMultiviewViewCount = wgt_limits.max_mesh_multiview_view_count;
-
+    let mut chain = limits.nextInChain;
+    while let Some(link) = unsafe { chain.as_ref() } {
+        match link.sType {
+            native::WGPUSType_NativeLimits => unsafe {
+                let native_limits = chain as *mut native::WGPUNativeLimits;
+                (*native_limits).maxNonSamplerBindings = wgt_limits.max_non_sampler_bindings;
+                (*native_limits).maxBindingArrayElementsPerShaderStage =
+                    wgt_limits.max_binding_array_elements_per_shader_stage;
+                (*native_limits).maxBindingArraySamplerElementsPerShaderStage =
+                    wgt_limits.max_binding_array_sampler_elements_per_shader_stage;
+                (*native_limits).maxMultiviewViewCount = wgt_limits.max_multiview_view_count;
+                (*native_limits).maxTaskWorkgroupTotalCount =
+                    wgt_limits.max_task_workgroup_total_count;
+                (*native_limits).maxTaskWorkgroupsPerDimension =
+                    wgt_limits.max_task_workgroups_per_dimension;
+                (*native_limits).maxMeshWorkgroupTotalCount =
+                    wgt_limits.max_mesh_workgroup_total_count;
+                (*native_limits).maxMeshWorkgroupsPerDimension =
+                    wgt_limits.max_mesh_workgroups_per_dimension;
+                (*native_limits).maxTaskInvocationsPerWorkgroup =
+                    wgt_limits.max_task_invocations_per_workgroup;
+                (*native_limits).maxTaskInvocationsPerDimension =
+                    wgt_limits.max_task_invocations_per_dimension;
+                (*native_limits).maxMeshInvocationsPerWorkgroup =
+                    wgt_limits.max_mesh_invocations_per_workgroup;
+                (*native_limits).maxMeshInvocationsPerDimension =
+                    wgt_limits.max_mesh_invocations_per_dimension;
+                (*native_limits).maxTaskPayloadSize = wgt_limits.max_task_payload_size;
+                (*native_limits).maxMeshOutputVertices = wgt_limits.max_mesh_output_vertices;
+                (*native_limits).maxMeshOutputPrimitives = wgt_limits.max_mesh_output_primitives;
+                (*native_limits).maxMeshOutputLayers = wgt_limits.max_mesh_output_layers;
+                (*native_limits).maxMeshMultiviewViewCount =
+                    wgt_limits.max_mesh_multiview_view_count;
+                (*native_limits).maxBlasPrimitiveCount = wgt_limits.max_blas_primitive_count;
+                (*native_limits).maxBlasGeometryCount = wgt_limits.max_blas_geometry_count;
+                (*native_limits).maxTlasInstanceCount = wgt_limits.max_tlas_instance_count;
+                (*native_limits).maxAccelerationStructuresPerShaderStage =
+                    wgt_limits.max_acceleration_structures_per_shader_stage;
+                (*native_limits).maxBuffersAndAccelerationStructuresPerShaderStage =
+                    wgt_limits.max_buffers_and_acceleration_structures_per_shader_stage;
+                (*native_limits).maxRayDispatchCount = wgt_limits.max_ray_dispatch_count;
+                (*native_limits).maxRayRecursionDepth = wgt_limits.max_ray_recursion_depth;
+            },
+            native::WGPUSType_CompatibilityModeLimits => unsafe {
+                let compat = chain as *mut native::WGPUCompatibilityModeLimits;
+                (*compat).maxStorageBuffersInVertexStage =
+                    wgt_limits.max_storage_buffers_in_vertex_stage;
+                (*compat).maxStorageTexturesInVertexStage =
+                    wgt_limits.max_storage_textures_in_vertex_stage;
+                (*compat).maxStorageBuffersInFragmentStage =
+                    wgt_limits.max_storage_buffers_in_fragment_stage;
+                (*compat).maxStorageTexturesInFragmentStage =
+                    wgt_limits.max_storage_textures_in_fragment_stage;
+            },
+            _ => {}
         }
-    };
+        chain = link.next;
+    }
 }
 
 #[inline]
@@ -725,6 +721,7 @@ pub fn map_required_limits(
     limits: &native::WGPULimits,
     base_limits: wgt::Limits,
     extras: Option<&native::WGPUNativeLimits>,
+    compat: Option<&native::WGPUCompatibilityModeLimits>,
 ) -> wgt::Limits {
     let mut wgt_limits = base_limits;
     if limits.maxTextureDimension1D != native::WGPU_LIMIT_U32_UNDEFINED {
@@ -853,6 +850,23 @@ pub fn map_required_limits(
             wgt_limits.max_mesh_output_layers = limits.maxMeshOutputLayers;
             wgt_limits.max_mesh_multiview_view_count = limits.maxMeshMultiviewViewCount;
 
+        }
+    }
+    if let Some(compat) = compat {
+        if compat.maxStorageBuffersInVertexStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_buffers_in_vertex_stage = compat.maxStorageBuffersInVertexStage;
+        }
+        if compat.maxStorageTexturesInVertexStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_textures_in_vertex_stage =
+                compat.maxStorageTexturesInVertexStage;
+        }
+        if compat.maxStorageBuffersInFragmentStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_buffers_in_fragment_stage =
+                compat.maxStorageBuffersInFragmentStage;
+        }
+        if compat.maxStorageTexturesInFragmentStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_textures_in_fragment_stage =
+                compat.maxStorageTexturesInFragmentStage;
         }
     }
     wgt_limits
@@ -2578,59 +2592,147 @@ mod tests {
         assert_eq!(map_texture_format(native), Some(wgt::TextureFormat::P010));
     }
 
-    /// Regression: chaining WGPUCompatibilityModeLimits panicked inside
-    /// map_device_descriptor. The FFI wrapper contains the panic, but the
-    /// device request's callback then never settles (the consumer sees a
-    /// dead request). The chain must come back as a rejection instead, and
-    /// the same descriptor without the chain must still map.
     #[test]
-    fn compatibility_mode_limits_chain_is_rejected_not_panicked() {
-        let compat = native::WGPUCompatibilityModeLimits {
+    fn limits_in_and_out_walk_full_chain_both_orders() {
+        let mut base = wgt::Limits::default();
+        base.max_storage_buffers_in_vertex_stage = 1;
+        base.max_storage_textures_in_vertex_stage = 2;
+        base.max_storage_buffers_in_fragment_stage = 3;
+        base.max_storage_textures_in_fragment_stage = 4;
+        base.max_non_sampler_bindings = 100;
+
+        // IN order 1: compat -> native
+        let native_in = native::WGPUNativeLimits {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_NativeLimits,
+            },
+            maxNonSamplerBindings: 256,
+            maxBindingArrayElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBindingArraySamplerElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMultiviewViewCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskWorkgroupTotalCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskWorkgroupsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshWorkgroupTotalCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshWorkgroupsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskInvocationsPerWorkgroup: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskInvocationsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshInvocationsPerWorkgroup: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshInvocationsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskPayloadSize: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshOutputVertices: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshOutputPrimitives: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshOutputLayers: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshMultiviewViewCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBlasPrimitiveCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBlasGeometryCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTlasInstanceCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxAccelerationStructuresPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBuffersAndAccelerationStructuresPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxRayDispatchCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxRayRecursionDepth: native::WGPU_LIMIT_U32_UNDEFINED,
+        };
+        let compat_in = native::WGPUCompatibilityModeLimits {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::addr_of!(native_in.chain).cast_mut(),
+                sType: native::WGPUSType_CompatibilityModeLimits,
+            },
+            maxStorageBuffersInVertexStage: 4,
+            maxStorageTexturesInVertexStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxStorageBuffersInFragmentStage: 8,
+            maxStorageTexturesInFragmentStage: 5,
+        };
+        let mut limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+        limits.nextInChain = std::ptr::addr_of!(compat_in.chain).cast_mut();
+        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.requiredLimits = &limits;
+
+        let (desc, _) = unsafe { map_device_descriptor(&descriptor, base.clone(), None, None) }
+            .expect("compat -> native chain must map");
+        assert_eq!(desc.required_limits.max_storage_buffers_in_vertex_stage, 4);
+        assert_eq!(desc.required_limits.max_storage_textures_in_vertex_stage, 2);
+        assert_eq!(desc.required_limits.max_storage_buffers_in_fragment_stage, 8);
+        assert_eq!(desc.required_limits.max_storage_textures_in_fragment_stage, 5);
+        assert_eq!(desc.required_limits.max_non_sampler_bindings, 256);
+
+        // IN order 2: native -> compat
+        let compat_in2 = native::WGPUCompatibilityModeLimits {
             chain: native::WGPUChainedStruct {
                 next: std::ptr::null_mut(),
                 sType: native::WGPUSType_CompatibilityModeLimits,
             },
-            maxStorageBuffersInVertexStage: 4,
-            maxStorageTexturesInVertexStage: 2,
+            maxStorageBuffersInVertexStage: 6,
+            maxStorageTexturesInVertexStage: 7,
             maxStorageBuffersInFragmentStage: 8,
-            maxStorageTexturesInFragmentStage: 4,
+            maxStorageTexturesInFragmentStage: 9,
         };
-        // Both structs are plain repr(C) PODs (integers, raw pointers,
-        // Option<fn> callbacks): zeroed is a valid "everything absent"
-        // descriptor, with only the chain pointers wired up by hand.
-        let mut limits: native::WGPULimits = unsafe { std::mem::zeroed() };
-        limits.nextInChain = std::ptr::addr_of!(compat.chain).cast_mut();
-        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
-        descriptor.requiredLimits = &limits;
+        let mut native_in2 = native_in;
+        native_in2.chain.next = std::ptr::addr_of!(compat_in2.chain).cast_mut();
+        let mut limits2: native::WGPULimits = unsafe { std::mem::zeroed() };
+        limits2.nextInChain = std::ptr::addr_of!(native_in2.chain).cast_mut();
+        descriptor.requiredLimits = &limits2;
+        let (desc2, _) = unsafe { map_device_descriptor(&descriptor, base.clone(), None, None) }
+            .expect("native -> compat chain must map");
+        assert_eq!(desc2.required_limits.max_storage_buffers_in_vertex_stage, 6);
+        assert_eq!(desc2.required_limits.max_storage_textures_in_vertex_stage, 7);
+        assert_eq!(desc2.required_limits.max_storage_buffers_in_fragment_stage, 8);
+        assert_eq!(desc2.required_limits.max_storage_textures_in_fragment_stage, 9);
+        assert_eq!(desc2.required_limits.max_non_sampler_bindings, 256);
 
-        let Err(message) = (
-            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
-        ) else {
-            panic!("WGPUCompatibilityModeLimits must be rejected, not mapped");
+        // OUT both orders: compat -> native and native -> compat
+        let mut out_wgt = wgt::Limits::default();
+        out_wgt.max_storage_buffers_in_vertex_stage = 11;
+        out_wgt.max_storage_textures_in_vertex_stage = 12;
+        out_wgt.max_storage_buffers_in_fragment_stage = 13;
+        out_wgt.max_storage_textures_in_fragment_stage = 14;
+        out_wgt.max_non_sampler_bindings = 777;
+
+        for compat_first in [true, false] {
+            let mut out_compat: native::WGPUCompatibilityModeLimits = unsafe { std::mem::zeroed() };
+            out_compat.chain.sType = native::WGPUSType_CompatibilityModeLimits;
+            let mut out_native: native::WGPUNativeLimits = unsafe { std::mem::zeroed() };
+            out_native.chain.sType = native::WGPUSType_NativeLimits;
+            let mut out_limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+            if compat_first {
+                out_compat.chain.next = std::ptr::addr_of_mut!(out_native.chain);
+                out_limits.nextInChain = std::ptr::addr_of_mut!(out_compat.chain);
+            } else {
+                out_native.chain.next = std::ptr::addr_of_mut!(out_compat.chain);
+                out_limits.nextInChain = std::ptr::addr_of_mut!(out_native.chain);
+            }
+            write_limits_struct(out_wgt.clone(), &mut out_limits);
+            assert_eq!(out_compat.maxStorageBuffersInVertexStage, 11);
+            assert_eq!(out_compat.maxStorageTexturesInVertexStage, 12);
+            assert_eq!(out_compat.maxStorageBuffersInFragmentStage, 13);
+            assert_eq!(out_compat.maxStorageTexturesInFragmentStage, 14);
+            assert_eq!(out_native.maxNonSamplerBindings, 777);
+        }
+    }
+
+    #[test]
+    fn device_descriptor_relays_default_queue_label() {
+        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.defaultQueue.label = native::WGPUStringView {
+            data: std::ptr::null(),
+            length: WGPU_STRLEN,
         };
-        assert!(
-            message.contains("WGPUCompatibilityModeLimits"),
-            "the rejection should name the chain: {message}"
-        );
-        assert!(
-            message.contains("maxStorageBuffersInVertexStage=4"),
-            "the rejection should report the requested values: {message}"
-        );
-
-        // Control: without the chain, the same descriptor maps and the
-        // request would proceed — the rejection targets the chain only.
-        // Note the zeroed struct's fields are 0, which map_required_limits
-        // honours as explicit overrides; one field is set here to check the
-        // request path applies the requested limits.
-        let mut plain: native::WGPULimits = unsafe { std::mem::zeroed() };
-        plain.maxBindGroups = 8;
-        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
-        descriptor.requiredLimits = &plain;
-        let (desc, error_callback) =
+        let (desc_none, _) =
             unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
-                .expect("a descriptor without the chain must map");
-        assert_eq!(desc.required_limits.max_bind_groups, 8);
-        assert!(error_callback.is_none());
+                .expect("descriptor with undefined defaultQueue label must map");
+        assert_eq!(desc_none.default_queue.label, None);
+
+        let name = b"main-queue";
+        descriptor.defaultQueue.label = native::WGPUStringView {
+            data: name.as_ptr() as *const std::ffi::c_char,
+            length: name.len(),
+        };
+        let (desc_named, _) =
+            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
+                .expect("descriptor with defaultQueue label must map");
+        assert_eq!(
+            desc_named.default_queue.label,
+            Some(std::borrow::Cow::Borrowed("main-queue"))
+        );
     }
 
     #[test]

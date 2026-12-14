@@ -27,7 +27,6 @@ All notable changes to wgpu-packer are documented in this file.
 - Uncaptured error callbacks now run outside the packer's error-sink lock so callbacks that re-enter the device API (e.g., pushing an error scope) cannot deadlock.
 - `WGPUNativeFeature_RayTracingPipelines` is now reported whenever `EXPERIMENTAL_RAY_TRACING_PIPELINES` is supported instead of being accidentally gated on `VULKAN_EXTERNAL_MEMORY_WIN32`.
 - A raw native device destroy now delivers the loss (reason + message, exactly once) at **instance-level** progression too (`wgpuInstanceProcessEvents`, `wgpuInstanceWaitAny`), not only at an explicit `wgpuDevicePoll`: destroyed handles are tracked by the shim (weak entries, dropped when the handle is released) and maintained during event processing, with the work capped at one non-blocking poll per tracked handle per call.
-- `wgpuAdapterRequestDevice` no longer panics on a `WGPUCompatibilityModeLimits` chain: the chain is rejected through the standard error path and the request callback settles with `WGPURequestDeviceStatus_Error` naming the chain and the four requested values.
 - TimedWaitAny gating of `timeout > 0` waits (shipped since the initial import) is pinned by binding-oracle tests: unknown instance features refuse at creation, a timed wait on a feature-less instance returns `WGPUWaitStatus_Error` without consuming, and mixed-sources waits (two devices' queues) refuse with the list untouched.
 
 ### Removed
