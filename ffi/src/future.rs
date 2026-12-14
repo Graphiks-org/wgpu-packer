@@ -11,10 +11,10 @@
 //! - `WaitAnyOnly`: callback delivered only by a `wgpuInstanceWaitAny`
 //!   covering the future.
 //!
-//! A future's membership in its instance is the pointer of the `Arc<Context>`
-//! shared by all objects of the same instance: no plumbing between
-//! objects is needed, and `wgpuInstanceWaitAny` rejects futures of another
-//! instance.
+//! A future's membership in its instance is the pointer of the
+//! `Arc<wgc::instance::Instance>` shared by all objects of the same instance:
+//! no plumbing between objects is needed, and `wgpuInstanceWaitAny` rejects
+//! futures of another instance.
 
 use std::{
     cell::RefCell,
@@ -26,10 +26,8 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use wgc::id as id;
 
 use crate::native;
-use crate::objects::Context;
 
 /// C callback ready to be fired, with everything it captures (message, handles).
 pub(crate) type Payload = Box<dyn FnOnce() + Send>;
@@ -42,7 +40,7 @@ pub(crate) enum Source {
     /// requestAdapter/requestDevice): completes without depending on a queue.
     Cpu,
     /// Operation tied to the timeline of a queue (map async, work done).
-    Queue(id::QueueId),
+    Queue(u64),
 }
 
 enum FutureState {
@@ -51,7 +49,7 @@ enum FutureState {
 }
 
 struct FutureEntry {
-    /// `Arc::as_ptr(context)` of the owning instance.
+    /// `Arc::as_ptr(instance)` of the owning instance.
     owner: usize,
     mode: native::WGPUCallbackMode,
     source: Source,
@@ -102,8 +100,8 @@ pub(crate) fn run_in_wait_scope<R>(poll: impl FnOnce() -> R) -> (R, Vec<u64>) {
     })
 }
 
-pub(crate) fn owner_of(context: &Arc<Context>) -> usize {
-    Arc::as_ptr(context) as usize
+pub(crate) fn owner_of(instance: &Arc<wgc::instance::Instance>) -> usize {
+    Arc::as_ptr(instance) as usize
 }
 
 /// webgpu.h: the mode of a CallbackInfo "Has no default" — 0 (set by the
@@ -144,7 +142,7 @@ pub(crate) fn effective_callback_mode(
 }
 
 pub(crate) fn register(
-    context: &Arc<Context>,
+    instance: &Arc<wgc::instance::Instance>,
     mode: native::WGPUCallbackMode,
     source: Source,
 ) -> u64 {
@@ -152,7 +150,7 @@ pub(crate) fn register(
     registry().lock().insert(
         future_id,
         FutureEntry {
-            owner: owner_of(context),
+            owner: owner_of(instance),
             mode,
             source,
             state: FutureState::Pending,
@@ -191,8 +189,8 @@ pub(crate) fn complete(future_id: u64, payload: Payload) {
 
 /// ProcessEvents: delivers all completed futures of mode
 /// `AllowProcessEvents` belonging to this instance.
-pub(crate) fn sweep_process_events(context: &Arc<Context>) {
-    let owner = owner_of(context);
+pub(crate) fn sweep_process_events(instance: &Arc<wgc::instance::Instance>) {
+    let owner = owner_of(instance);
     let mut payloads: Vec<Payload> = Vec::new();
     {
         let mut map = registry().lock();
@@ -219,8 +217,11 @@ pub(crate) fn sweep_process_events(context: &Arc<Context>) {
 /// Validates a wait list: non-null ids, no duplicates, known and owned
 /// by the instance. An already delivered future is absent from the registry → invalid.
 /// Returns the source of each future ("Mixed Sources" rule).
-pub(crate) fn wait_set_sources(context: &Arc<Context>, ids: &[u64]) -> Option<Vec<Source>> {
-    let owner = owner_of(context);
+pub(crate) fn wait_set_sources(
+    instance: &Arc<wgc::instance::Instance>,
+    ids: &[u64],
+) -> Option<Vec<Source>> {
+    let owner = owner_of(instance);
     let map = registry().lock();
     let mut seen = std::collections::HashSet::new();
     let mut sources = Vec::with_capacity(ids.len());
@@ -260,8 +261,8 @@ pub(crate) fn take_ready_payloads(ids: &[u64]) -> Vec<(u64, Payload)> {
 /// Instance destruction: silently cancels the undelivered callbacks
 /// (webgpu.h: callbacks may be cancelled at destruction). The
 /// `OwnedHandle` guards of the dropped payloads release their handles.
-pub(crate) fn purge(context: &Arc<Context>) {
-    let owner = owner_of(context);
+pub(crate) fn purge(instance: &Arc<wgc::instance::Instance>) {
+    let owner = owner_of(instance);
     let mut map = registry().lock();
     let owned: Vec<u64> = map
         .iter()
