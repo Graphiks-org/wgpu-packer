@@ -56,6 +56,17 @@ void wgpu_headers_compile_probe(void) {
     counters.IndirectCommandBufferMemory = 0;
     (void)native_limits; (void)counters;
 
+    /* The surface color-space capabilities chain and the damage rectangles. */
+    WGPUSurfaceCapabilitiesColorSpaces color_spaces = WGPU_SURFACE_CAPABILITIES_COLOR_SPACES_INIT;
+    WGPUSurfaceCapabilities surface_caps;
+    surface_caps.nextInChain = &color_spaces.chain;
+    color_spaces.formatCapabilities = NULL;
+    color_spaces.formatCapabilityCount = 0;
+    WGPUNativeRect damage = {0, 0, 16, 16};
+    (void)wgpuSurfacePresentWithDamage(NULL, &damage, 1);
+    (void)wgpuSurfaceCapabilitiesColorSpacesFreeMembers(color_spaces);
+    (void)surface_caps;
+
     WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
                                | WGPUNativeBufferUsage_TlasInput;
     WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task

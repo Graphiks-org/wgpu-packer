@@ -10,6 +10,7 @@ use crate::conv;
 use crate::follow_chain;
 use crate::native;
 use crate::objects::*;
+use crate::utils::make_slice;
 
 // Surface methods
 
@@ -165,7 +166,71 @@ pub unsafe extern "C" fn wgpuSurfaceGetCapabilities(
             capabilities.alphaModeCount = 0;
         }
 
+        // The chained color-space capabilities, one node per chain.
+        unsafe { fill_surface_capabilities_color_spaces(&caps, capabilities.nextInChain) };
+
         native::WGPUStatus_Success
+        },
+    )
+}
+
+/// Fills every WGPUSurfaceCapabilitiesColorSpaces node of a surface
+/// capabilities OUT-chain: one entry per format the surface supports and
+/// webgpu.h can name, with its color spaces. The array is owned by the
+/// consumer (wgpuSurfaceCapabilitiesColorSpacesFreeMembers).
+pub(crate) unsafe fn fill_surface_capabilities_color_spaces(
+    caps: &wgt::SurfaceCapabilities,
+    chain: *mut native::WGPUChainedStruct,
+) {
+    let mut link = chain;
+    while let Some(current) = unsafe { link.as_ref() } {
+        if current.sType == native::WGPUSType_SurfaceCapabilitiesColorSpaces {
+            let node = link as *mut native::WGPUSurfaceCapabilitiesColorSpaces;
+            let entries: Box<[native::WGPUSurfaceFormatCapabilities]> = caps
+                .format_capabilities
+                .iter()
+                .filter_map(|entry| {
+                    conv::to_native_texture_format(entry.format).map(|format| {
+                        native::WGPUSurfaceFormatCapabilities {
+                            format,
+                            colorSpaces: entry.color_spaces.bits(),
+                        }
+                    })
+                })
+                .collect();
+            unsafe {
+                // Writing over a node that still owns its array (a second
+                // call without FreeMembers in between) leaks it — say so.
+                if !(*node).formatCapabilities.is_null() && (*node).formatCapabilityCount > 0 {
+                    log::warn!(
+                        "wgpuSurfaceGetCapabilities: a color-space node still owns its array \
+                         (call wgpuSurfaceCapabilitiesColorSpacesFreeMembers between calls) — leaked"
+                    );
+                }
+                (*node).formatCapabilityCount = entries.len();
+                (*node).formatCapabilities = entries.as_ptr();
+                mem::forget(entries);
+            }
+        }
+        link = current.next;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wgpuSurfaceCapabilitiesColorSpacesFreeMembers(
+    capabilities: native::WGPUSurfaceCapabilitiesColorSpaces,
+) {
+    crate::ffi_utils::contain_entry(
+        "wgpuSurfaceCapabilitiesColorSpacesFreeMembers",
+        (),
+        || {
+
+        if !capabilities.formatCapabilities.is_null() && capabilities.formatCapabilityCount > 0 {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                capabilities.formatCapabilities as *mut native::WGPUSurfaceFormatCapabilities,
+                capabilities.formatCapabilityCount,
+            )))
+        }
         },
     )
 }
@@ -238,6 +303,38 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
     )
 }
 
+/// Presents the surface's current texture, declaring the rectangles that
+/// changed since the previous present (none for a full present). Shared by
+/// wgpuSurfacePresent and wgpuSurfacePresentWithDamage.
+fn present(surface: &WGPUSurfaceImpl, damage_rects: &[wgt::Rect<u32>]) -> native::WGPUStatus {
+    // The flag is set BEFORE presenting: wgpu-core takes the image away from
+    // the surface during present, so a texture released between the two lines
+    // must not try to discard it. Setting it after left a window where the
+    // drop path called surface_texture_discard on a freed image.
+    surface
+        .has_surface_presented
+        .store(true, atomic::Ordering::SeqCst);
+
+    match surface.inner.present_with_damage(damage_rects) {
+        // Honest statuses: this header revision's WGPUStatus
+        // has no SuccessSuboptimal — Suboptimal stays Success with a
+        // log, the degraded states report Error.
+        Ok(wgt::SurfaceStatus::Good) => native::WGPUStatus_Success,
+        Ok(wgt::SurfaceStatus::Suboptimal) => {
+            log::warn!("Presentation suboptimal");
+            native::WGPUStatus_Success
+        }
+        Ok(status) => {
+            log::error!("Presentation degraded: {status:?}");
+            native::WGPUStatus_Error
+        }
+        Err(cause) => {
+            log::warn!("Presentation error: {}", cause);
+            native::WGPUStatus_Error
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wgpuSurfacePresent(surface: native::WGPUSurface) -> native::WGPUStatus {
     crate::ffi_utils::contain_entry(
@@ -246,33 +343,33 @@ pub unsafe extern "C" fn wgpuSurfacePresent(surface: native::WGPUSurface) -> nat
         || {
 
         let surface = surface.as_ref().expect("invalid surface");
+        present(surface, &[])
+        },
+    )
+}
 
-        // The flag is set BEFORE presenting: wgpu-core takes the image away from
-        // the surface during present, so a texture released between the two lines
-        // must not try to discard it. Setting it after left a window where the
-        // drop path called surface_texture_discard on a freed image.
-        surface
-            .has_surface_presented
-            .store(true, atomic::Ordering::SeqCst);
+#[no_mangle]
+pub unsafe extern "C" fn wgpuSurfacePresentWithDamage(
+    surface: native::WGPUSurface,
+    damage_rects: *const native::WGPUNativeRect,
+    damage_rect_count: usize,
+) -> native::WGPUStatus {
+    crate::ffi_utils::contain_entry(
+        "wgpuSurfacePresentWithDamage",
+        native::WGPUStatus_Error,
+        || {
 
-        match surface.inner.present() {
-            // Honest statuses: this header revision's WGPUStatus
-            // has no SuccessSuboptimal — Suboptimal stays Success with a
-            // log, the degraded states report Error.
-            Ok(wgt::SurfaceStatus::Good) => native::WGPUStatus_Success,
-            Ok(wgt::SurfaceStatus::Suboptimal) => {
-                log::warn!("Presentation suboptimal");
-                native::WGPUStatus_Success
-            }
-            Ok(status) => {
-                log::error!("Presentation degraded: {status:?}");
-                native::WGPUStatus_Error
-            }
-            Err(cause) => {
-                log::warn!("Presentation error: {}", cause);
-                native::WGPUStatus_Error
-            }
-        }
+        let surface = surface.as_ref().expect("invalid surface");
+        let rects: Vec<wgt::Rect<u32>> = make_slice(damage_rects, damage_rect_count)
+            .iter()
+            .map(|rect| wgt::Rect {
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            })
+            .collect();
+        present(surface, &rects)
         },
     )
 }
@@ -420,4 +517,75 @@ pub unsafe extern "C" fn wgpuSurfaceGetDisplayHdrInfo(
         native::WGPUStatus_Success
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The color-space OUT-chain of wgpuSurfaceGetCapabilities: every
+    /// WGPUSType_SurfaceCapabilitiesColorSpaces node of the chain gets one
+    /// entry per format the surface supports, after the nodes it does not
+    /// know; the array is freed by FreeMembers.
+    #[test]
+    fn color_spaces_chain_is_filled_per_format() {
+        let caps = wgt::SurfaceCapabilities {
+            formats: vec![
+                wgt::TextureFormat::Bgra8Unorm,
+                wgt::TextureFormat::Rgba16Float,
+            ],
+            format_capabilities: vec![
+                wgt::SurfaceFormatCapabilities {
+                    format: wgt::TextureFormat::Bgra8Unorm,
+                    color_spaces: wgt::SurfaceColorSpaces::SRGB | wgt::SurfaceColorSpaces::EXTENDED_SRGB,
+                },
+                wgt::SurfaceFormatCapabilities {
+                    format: wgt::TextureFormat::Rgba16Float,
+                    color_spaces: wgt::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR
+                        | wgt::SurfaceColorSpaces::BT2100_PQ,
+                },
+            ],
+            present_modes: Vec::new(),
+            alpha_modes: Vec::new(),
+            usages: wgt::TextureUsages::RENDER_ATTACHMENT,
+        };
+
+        let mut node = native::WGPUSurfaceCapabilitiesColorSpaces {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_SurfaceCapabilitiesColorSpaces,
+            },
+            formatCapabilityCount: 0,
+            formatCapabilities: std::ptr::null(),
+        };
+        // A node the function does not know, ahead of the right one.
+        let mut unrelated = native::WGPUChainedStruct {
+            next: &mut node.chain,
+            sType: 0x0003FFFF,
+        };
+        unsafe { fill_surface_capabilities_color_spaces(&caps, &mut unrelated) };
+
+        assert_eq!(node.formatCapabilityCount, 2);
+        let entries =
+            unsafe { std::slice::from_raw_parts(node.formatCapabilities, node.formatCapabilityCount) };
+        assert_eq!(entries[0].format, native::WGPUTextureFormat_BGRA8Unorm);
+        assert_eq!(
+            entries[0].colorSpaces,
+            (wgt::SurfaceColorSpaces::SRGB | wgt::SurfaceColorSpaces::EXTENDED_SRGB).bits()
+        );
+        assert_eq!(entries[1].format, native::WGPUTextureFormat_RGBA16Float);
+        assert_eq!(
+            entries[1].colorSpaces,
+            (wgt::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR | wgt::SurfaceColorSpaces::BT2100_PQ)
+                .bits()
+        );
+        // The chain nodes are untouched.
+        assert_eq!(unrelated.sType, 0x0003FFFF);
+        assert_eq!(node.chain.sType, native::WGPUSType_SurfaceCapabilitiesColorSpaces);
+        assert!(node.chain.next.is_null());
+
+        // Freed without double free: the count and the pointer are what
+        // FreeMembers reads.
+        unsafe { wgpuSurfaceCapabilitiesColorSpacesFreeMembers(node) };
+    }
 }

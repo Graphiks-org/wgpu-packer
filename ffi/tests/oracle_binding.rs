@@ -3227,6 +3227,41 @@ fn callback_mode_zero_from_init_macros_is_accepted() {
     }
 }
 
+/// The surface color-space capabilities chain and present-with-damage are
+/// entry points of their own: resolvable by name, safe on a zeroed struct
+/// and on a null handle (error status, no abort).
+#[test]
+fn surface_capabilities_color_spaces_free_members_safe() {
+    unsafe {
+        for name in [
+            "wgpuSurfaceCapabilitiesColorSpacesFreeMembers",
+            "wgpuSurfacePresentWithDamage",
+        ] {
+            assert!(
+                wgpu_packer::wgpuGetProcAddress(sv(name.as_bytes())).is_some(),
+                "{name} must be resolvable"
+            );
+        }
+
+        let empty: WGPUSurfaceCapabilitiesColorSpaces = zeroed();
+        without_contained_panics(|| {
+            wgpu_packer::wgpuSurfaceCapabilitiesColorSpacesFreeMembers(empty);
+        });
+
+        let rect = WGPUNativeRect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 16,
+        };
+        let (status, panics) = contained_panics(|| {
+            wgpu_packer::wgpuSurfacePresentWithDamage(std::ptr::null(), &rect, 1)
+        });
+        assert_eq!(status, WGPUStatus_Error);
+        assert_eq!(panics.len(), 1, "a null surface is refused, not dereferenced");
+    }
+}
+
 /// Final review: smoke the phase 2-3 entry points end to end on a real
 /// adapter — coherent answers, no abort, whatever the support level.
 #[test]

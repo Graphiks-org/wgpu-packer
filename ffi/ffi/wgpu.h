@@ -57,6 +57,8 @@ typedef enum WGPUNativeSType
     WGPUSType_RequestAdapterOptionsExtras = 0x00030015,
     /** Identifies @ref WGPUMemoryHintsExtras. */
     WGPUSType_MemoryHintsExtras = 0x00030016,
+    /** Identifies the @ref WGPUSurfaceCapabilitiesColorSpaces OUT-chain. */
+    WGPUSType_SurfaceCapabilitiesColorSpaces = 0x00030017,
     WGPUNativeSType_Force32 = 0x7FFFFFFF
 } WGPUNativeSType;
 
@@ -1833,6 +1835,66 @@ typedef struct WGPUSurfaceColorManagementExtras {
     WGPUNativeSurfaceColorSpace colorSpace;
     WGPUToneMappingMode toneMappingMode;
 } WGPUSurfaceColorManagementExtras;
+
+/**
+ * Color spaces a surface format can be presented in: wgpu-types'
+ * SurfaceColorSpaces, bit for bit.
+ */
+typedef uint32_t WGPUNativeSurfaceColorSpaceFlags;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_None = 0;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_Srgb = 1 << 0;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_ExtendedSrgbLinear = 1 << 1;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_DisplayP3 = 1 << 2;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_Bt2100Pq = 1 << 3;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_Bt2100Hlg = 1 << 4;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_ExtendedSrgb = 1 << 5;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_ExtendedDisplayP3 = 1 << 6;
+static const WGPUNativeSurfaceColorSpaceFlags WGPUNativeSurfaceColorSpaceFlags_PassThrough = 1 << 7;
+
+/** The color spaces one surface format can be presented in. */
+typedef struct WGPUSurfaceFormatCapabilities {
+    WGPUTextureFormat format;
+    WGPUNativeSurfaceColorSpaceFlags colorSpaces;
+} WGPUSurfaceFormatCapabilities;
+
+/**
+ * OUT-chain of @ref WGPUSurfaceCapabilities: the color spaces of each
+ * format the surface supports. Consumers chain it in their
+ * WGPUSurfaceCapabilities.nextInChain before @ref wgpuSurfaceGetCapabilities,
+ * with @ref chain.sType set to @ref WGPUSType_SurfaceCapabilitiesColorSpaces.
+ * The formatCapabilities array is owned by the caller: free it with
+ * @ref wgpuSurfaceCapabilitiesColorSpacesFreeMembers.
+ */
+typedef struct WGPUSurfaceCapabilitiesColorSpaces {
+    WGPUChainedStruct chain;
+    size_t formatCapabilityCount;
+    WGPUSurfaceFormatCapabilities const * formatCapabilities;
+} WGPUSurfaceCapabilitiesColorSpaces;
+
+#define WGPU_SURFACE_CAPABILITIES_COLOR_SPACES_INIT _wgpu_MAKE_INIT_STRUCT(WGPUSurfaceCapabilitiesColorSpaces, { \
+    /*.chain=*/_wgpu_MAKE_INIT_STRUCT(WGPUChainedStruct, { \
+        /*.next=*/NULL _wgpu_COMMA \
+        /*.sType=*/(WGPUSType)WGPUSType_SurfaceCapabilitiesColorSpaces _wgpu_COMMA \
+    }) _wgpu_COMMA \
+    /*.formatCapabilityCount=*/0 _wgpu_COMMA \
+    /*.formatCapabilities=*/NULL _wgpu_COMMA \
+})
+
+WGPU_EXPORT void wgpuSurfaceCapabilitiesColorSpacesFreeMembers(WGPUSurfaceCapabilitiesColorSpaces capabilities) WGPU_FUNCTION_ATTRIBUTE;
+
+/** A rectangle, in pixels of the surface. */
+typedef struct WGPUNativeRect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+} WGPUNativeRect;
+
+/**
+ * Like @ref wgpuSurfacePresent, declaring the rectangles that changed since
+ * the previous present: the rest may keep its previous content.
+ */
+WGPU_EXPORT WGPUStatus wgpuSurfacePresentWithDamage(WGPUSurface surface, WGPUNativeRect const * damageRects, size_t damageRectCount) WGPU_FUNCTION_ATTRIBUTE;
 
 /**
  * Chained in @ref WGPURenderPipelineDescriptor: the multiview mask
