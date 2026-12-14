@@ -2433,6 +2433,48 @@ pub(crate) fn map_texture_selector(range: &native::WGPUImageSubresourceRange) ->
     }
 }
 
+/// Reads webgpu.h WGPUTextureBindingViewDimension in the texture
+/// descriptor chain (None if absent).
+pub(crate) unsafe fn chained_texture_binding_view_dimension(
+    descriptor: &native::WGPUTextureDescriptor,
+) -> Option<native::WGPUTextureViewDimension> {
+    unsafe {
+        crate::utils::chain_entry::<native::WGPUTextureBindingViewDimension>(
+            descriptor.nextInChain,
+            native::WGPUSType_TextureBindingViewDimension,
+        )
+    }
+    .map(|chained| chained.textureBindingViewDimension)
+}
+
+/// Maps a `WGPUTextureDescriptor`. The binding view dimension of its chain
+/// (webgpu.h WGPUTextureBindingViewDimension) is relayed to wgpu-core,
+/// which validates its layer count and keeps it only on adapters without
+/// the arbitrary binding view dimensions capability (GLES class); Metal,
+/// DX12 and Vulkan adapters have it.
+pub(crate) unsafe fn map_texture_descriptor(
+    descriptor: &native::WGPUTextureDescriptor,
+) -> wgc::resource::TextureDescriptor<'_> {
+    wgc::resource::TextureDescriptor {
+        label: string_view_into_label(descriptor.label),
+        size: map_extent3d(&descriptor.size),
+        mip_level_count: descriptor.mipLevelCount,
+        sample_count: descriptor.sampleCount,
+        dimension: map_texture_dimension(descriptor.dimension)
+            .unwrap_or(wgt::TextureDimension::D2),
+        format: map_texture_format(descriptor.format)
+            .expect("invalid texture format for texture descriptor"),
+        usage: from_u64_bits(descriptor.usage)
+            .expect("invalid texture usage for texture descriptor"),
+        view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
+            .iter()
+            .map(|v| map_texture_format(*v).expect("invalid view format for texture descriptor"))
+            .collect(),
+        texture_binding_view_dimension: unsafe { chained_texture_binding_view_dimension(descriptor) }
+            .and_then(map_texture_view_dimension),
+    }
+}
+
 /// Maps the WGPUSurfaceColorManagement chain to wgpu-types' color space.
 ///
 /// `SRGB` + `Standard` is `Auto`, the wgpu 30 default. `DisplayP3` and

@@ -143,6 +143,13 @@ void wgpu_headers_compile_probe(void) {
     view_transition.state = (WGPUNativeTextureUses)WGPUNativeTextureUses_StorageReadWrite;
     (void)view_transition;
 
+    /* Surface support, external initialization and descriptor validation. */
+    (void)wgpuAdapterIsSurfaceSupported(NULL, NULL);
+    (void)wgpuDeviceIsSurfaceSupported(NULL, NULL);
+    (void)wgpuTextureMarkExternallyInitialized(NULL);
+    (void)wgpuAdapterValidateDeviceDescriptor(NULL, NULL);
+    (void)wgpuDeviceValidateTextureDescriptor(NULL, NULL);
+
     WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
                                | WGPUNativeBufferUsage_TlasInput;
     WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task

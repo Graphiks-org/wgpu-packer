@@ -298,3 +298,18 @@ pub unsafe extern "C" fn wgpuTextureViewRelease(texture_view: native::WGPUTextur
         },
     )
 }
+
+/// Marks the whole texture as already initialized: wgpu skips its lazy
+/// zero-initialization. The caller guarantees the content is initialized.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuTextureMarkExternallyInitialized(texture: native::WGPUTexture) {
+    crate::ffi_utils::contain_entry(
+        "wgpuTextureMarkExternallyInitialized",
+        (),
+        || {
+
+        let texture = texture.as_ref().expect("invalid texture");
+        unsafe { texture.inner.mark_externally_initialized() };
+        },
+    )
+}

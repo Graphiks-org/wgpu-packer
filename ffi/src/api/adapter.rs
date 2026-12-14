@@ -490,6 +490,68 @@ pub unsafe extern "C" fn wgpuAdapterGetRayTracingInvocationReorderMode(
     )
 }
 
+/// Whether the adapter can present to the surface.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuAdapterIsSurfaceSupported(
+    adapter: native::WGPUAdapter,
+    surface: native::WGPUSurface,
+) -> native::WGPUBool {
+    crate::ffi_utils::contain_entry("wgpuAdapterIsSurfaceSupported", 0, || {
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        let surface = surface.as_ref().expect("invalid surface");
+
+        adapter.inner.is_surface_supported(&surface.inner) as native::WGPUBool
+    })
+}
+
+/// Validates a device descriptor against the adapter, with the checks of
+/// wgpuAdapterRequestDevice, without creating a device. NULL is the default
+/// descriptor. The cause of a refusal is logged; no error handler runs.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuAdapterValidateDeviceDescriptor(
+    adapter: native::WGPUAdapter,
+    descriptor: Option<&native::WGPUDeviceDescriptor>,
+) -> native::WGPUStatus {
+    crate::ffi_utils::contain_entry(
+        "wgpuAdapterValidateDeviceDescriptor",
+        native::WGPUStatus_Error,
+        || {
+
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        let base_limits = get_base_device_limits_from_adapter_limits(&adapter.inner.limits());
+        let mut desc = match descriptor {
+            // The descriptor rejection channel of the request path, here
+            // answered through the status.
+            Some(descriptor) => match follow_chain!(
+                map_device_descriptor(
+                    (descriptor, base_limits),
+                    WGPUSType_DeviceExtras => native::WGPUDeviceExtras,
+                    WGPUSType_ExperimentalFeaturesExtras => native::WGPUExperimentalFeaturesExtras
+                )
+            ) {
+                Ok((desc, _)) => desc,
+                Err(message) => {
+                    log::error!("wgpuAdapterValidateDeviceDescriptor: {message}");
+                    return native::WGPUStatus_Error;
+                }
+            },
+            None => wgt::DeviceDescriptor {
+                required_limits: base_limits,
+                ..Default::default()
+            },
+        };
+
+        match adapter.inner.validate_device_descriptor(&mut desc) {
+            Ok(()) => native::WGPUStatus_Success,
+            Err(cause) => {
+                log::error!("wgpuAdapterValidateDeviceDescriptor: {cause}");
+                native::WGPUStatus_Error
+            }
+        }
+        },
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wgpuAdapterGetPresentationTimestamp(
     adapter: native::WGPUAdapter,

@@ -1016,31 +1016,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
         let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
-        let desc = wgt::TextureDescriptor {
-            label: string_view_into_label(descriptor.label),
-            size: conv::map_extent3d(&descriptor.size),
-            mip_level_count: descriptor.mipLevelCount,
-            sample_count: descriptor.sampleCount,
-            dimension: conv::map_texture_dimension(descriptor.dimension)
-                .unwrap_or(wgt::TextureDimension::D2),
-            format: conv::map_texture_format(descriptor.format)
-                .expect("invalid texture format for texture descriptor"),
-            usage: from_u64_bits(descriptor.usage)
-                .expect("invalid texture usage for texture descriptor"),
-            view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
-                .iter()
-                .map(|v| {
-                    conv::map_texture_format(*v).expect("invalid view format for texture descriptor")
-                })
-                .collect(),
-            // webgpu.h: the binding view dimension arrives chained
-            // (WGPUSType_TextureBindingViewDimension). wgpu-core validates
-            // its layer count and keeps it only on adapters without the
-            // arbitrary binding view dimensions capability (GLES class);
-            // Metal, DX12 and Vulkan adapters have it.
-            texture_binding_view_dimension: chained_texture_binding_view_dimension(descriptor)
-                .and_then(conv::map_texture_view_dimension),
-        };
+        let desc = conv::map_texture_descriptor(descriptor);
 
         // Packer-side resolution (explicit value, else the derivation rule):
         // what wgpuTextureGetTextureBindingViewDimension reports when
@@ -1049,7 +1025,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
             descriptor.dimension,
             descriptor.sampleCount,
             descriptor.size.depthOrArrayLayers,
-            chained_texture_binding_view_dimension(descriptor),
+            conv::chained_texture_binding_view_dimension(descriptor),
         );
 
         // Validation errors are routed by wgpu-core to the device error bridge.
@@ -1071,25 +1047,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
         }))
         },
     )
-}
-
-/// Reads WGPUTextureBindingViewDimension in the texture descriptor
-/// chain (None if absent).
-unsafe fn chained_texture_binding_view_dimension(
-    descriptor: &native::WGPUTextureDescriptor,
-) -> Option<native::WGPUTextureViewDimension> {
-    let mut next = descriptor.nextInChain;
-    while let Some(chain) = unsafe { next.as_ref() } {
-        if chain.sType == native::WGPUSType_TextureBindingViewDimension {
-            let extra = unsafe {
-                &*(chain as *const native::WGPUChainedStruct
-                    as *const native::WGPUTextureBindingViewDimension)
-            };
-            return Some(extra.textureBindingViewDimension);
-        }
-        next = chain.next;
-    }
-    None
 }
 
 #[no_mangle]
@@ -1927,6 +1884,54 @@ pub unsafe extern "C" fn wgpuDeviceGetAllocatorReport(
                     blockCount: 0,
                 };
                 native::WGPUStatus_Success
+            }
+        }
+        },
+    )
+}
+
+/// Whether the adapter of the device can present to the surface.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuDeviceIsSurfaceSupported(
+    device: native::WGPUDevice,
+    surface: native::WGPUSurface,
+) -> native::WGPUBool {
+    crate::ffi_utils::contain_entry("wgpuDeviceIsSurfaceSupported", 0, || {
+        let device = device.as_ref().expect("invalid device");
+        let surface = surface.as_ref().expect("invalid surface");
+
+        device
+            .adapter
+            .inner
+            .is_surface_supported(&surface.inner) as native::WGPUBool
+    })
+}
+
+/// Validates a texture descriptor against the device, with the checks of
+/// wgpuDeviceCreateTexture, without creating the texture. The cause of a
+/// refusal is logged; no error handler runs.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuDeviceValidateTextureDescriptor(
+    device: native::WGPUDevice,
+    descriptor: Option<&native::WGPUTextureDescriptor>,
+) -> native::WGPUStatus {
+    crate::ffi_utils::contain_entry(
+        "wgpuDeviceValidateTextureDescriptor",
+        native::WGPUStatus_Error,
+        || {
+
+        let device = device.as_ref().expect("invalid device");
+        let Some(descriptor) = descriptor else {
+            log::error!("wgpuDeviceValidateTextureDescriptor: no descriptor");
+            return native::WGPUStatus_Error;
+        };
+
+        let desc = conv::map_texture_descriptor(descriptor);
+        match device.inner.validate_texture_descriptor(&desc) {
+            Ok(()) => native::WGPUStatus_Success,
+            Err(cause) => {
+                log::error!("wgpuDeviceValidateTextureDescriptor: {cause}");
+                native::WGPUStatus_Error
             }
         }
         },

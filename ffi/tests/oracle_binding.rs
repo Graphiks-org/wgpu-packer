@@ -3712,6 +3712,114 @@ fn compute_subgroup_size_transitions_and_metal_buffer_smoke() {
     }
 }
 
+/// The descriptor validations and the external initialization are entry
+/// points of their own: a device descriptor is checked against the adapter
+/// without creating a device (the default one passes, an absurd limit is
+/// refused), a texture descriptor against the device (16x16 passes, a zero
+/// width is refused) — nothing reported to any error handler; a texture can
+/// be marked initialized; null handles are refused without abort.
+#[test]
+fn descriptor_validation_and_external_init_smoke() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        // The default descriptor, then the adapter's own limits: valid.
+        assert_eq!(
+            wgpu_packer::wgpuAdapterValidateDeviceDescriptor(adapter, None),
+            WGPUStatus_Success
+        );
+        let mut limits = zeroed::<WGPULimits>();
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut limits)),
+            WGPUStatus_Success
+        );
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.requiredLimits = &limits;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterValidateDeviceDescriptor(adapter, Some(&ddesc)),
+            WGPUStatus_Success
+        );
+        // An absurd bind group limit: refused, and only through the status.
+        limits.maxBindGroups = u32::MAX - 1;
+        let mut absurd = zeroed::<WGPUDeviceDescriptor>();
+        absurd.requiredLimits = &limits;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterValidateDeviceDescriptor(adapter, Some(&absurd)),
+            WGPUStatus_Error
+        );
+        assert_eq!(errors.count(), 0, "nothing reported: {}", errors.describe());
+
+        // A texture descriptor: valid, then a zero width.
+        let descriptor = |width: u32| {
+            let mut tdesc = texture_descriptor_defaults();
+            tdesc.usage = WGPUTextureUsage_TextureBinding;
+            tdesc.size = WGPUExtent3D {
+                width,
+                height: 16,
+                depthOrArrayLayers: 1,
+            };
+            tdesc.format = WGPUTextureFormat_RGBA8Unorm;
+            tdesc
+        };
+        assert_eq!(
+            wgpu_packer::wgpuDeviceValidateTextureDescriptor(device, Some(&descriptor(16))),
+            WGPUStatus_Success
+        );
+        assert_eq!(
+            wgpu_packer::wgpuDeviceValidateTextureDescriptor(device, Some(&descriptor(0))),
+            WGPUStatus_Error
+        );
+        assert_eq!(wgpu_packer::wgpuDeviceValidateTextureDescriptor(device, None), WGPUStatus_Error);
+        assert_eq!(errors.count(), 0, "nothing reported: {}", errors.describe());
+
+        // External initialization of a real texture.
+        let texture = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&descriptor(16)));
+        assert!(!texture.is_null(), "{}", errors.describe());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuTextureMarkExternallyInitialized(texture);
+        });
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // Null handles: refused packer-side, no abort.
+        for refused in [
+            contained_panics(|| {
+                wgpu_packer::wgpuAdapterIsSurfaceSupported(std::ptr::null(), std::ptr::null()) == 0
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuDeviceIsSurfaceSupported(std::ptr::null(), std::ptr::null()) == 0
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuTextureMarkExternallyInitialized(std::ptr::null());
+                true
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuAdapterValidateDeviceDescriptor(std::ptr::null(), None)
+                    == WGPUStatus_Error
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuDeviceValidateTextureDescriptor(std::ptr::null(), None)
+                    == WGPUStatus_Error
+            }),
+        ] {
+            assert!(refused.0);
+            assert_eq!(refused.1.len(), 1, "one contained panic: {:?}", refused.1);
+        }
+
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// Final review: smoke the phase 2-3 entry points end to end on a real
 /// adapter — coherent answers, no abort, whatever the support level.
 #[test]

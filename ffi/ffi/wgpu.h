@@ -2392,6 +2392,32 @@ WGPU_EXPORT void wgpuRayTracingPassEncoderEnd(WGPURayTracingPassEncoder encoder)
 WGPU_EXPORT void wgpuRayTracingPassEncoderAddRef(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
 WGPU_EXPORT void wgpuRayTracingPassEncoderRelease(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
 
+/** Whether the adapter can present to the surface. */
+WGPU_EXPORT WGPUBool wgpuAdapterIsSurfaceSupported(WGPUAdapter adapter, WGPUSurface surface) WGPU_FUNCTION_ATTRIBUTE;
+/** Whether the adapter of the device can present to the surface. */
+WGPU_EXPORT WGPUBool wgpuDeviceIsSurfaceSupported(WGPUDevice device, WGPUSurface surface) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * Marks the whole texture as already initialized: wgpu will not clear it on
+ * first use. The caller guarantees that the entire content is initialized
+ * (otherwise the shaders read uninitialized memory).
+ */
+WGPU_EXPORT void wgpuTextureMarkExternallyInitialized(WGPUTexture texture) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * Validates a device descriptor against the adapter without creating the
+ * device: the checks of wgpuAdapterRequestDevice. NULL is the default
+ * descriptor. The cause of a refusal is logged.
+ */
+WGPU_EXPORT WGPUStatus wgpuAdapterValidateDeviceDescriptor(WGPUAdapter adapter, WGPU_NULLABLE WGPUDeviceDescriptor const * descriptor) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * Validates a texture descriptor against the device without creating the
+ * texture: the checks of wgpuDeviceCreateTexture. The cause of a refusal is
+ * logged.
+ */
+WGPU_EXPORT WGPUStatus wgpuDeviceValidateTextureDescriptor(WGPUDevice device, WGPU_NULLABLE WGPUTextureDescriptor const * descriptor) WGPU_FUNCTION_ATTRIBUTE;
+
 /** wgpu-types' AccelerationStructureFlags, bit for bit. */
 typedef enum WGPUNativeAsFlags {
     WGPUNativeAsFlags_AllowUpdate = 1 << 0,
