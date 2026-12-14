@@ -167,6 +167,84 @@ All of them chain through `nextInChain` and live only in `wgpu.h`:
 - `WGPUDeviceExtras.tracePath` is now live (api trace capture): it costs
   ~2.6 MB of trace serialization in the static library.
 
+Native extensions added for wgpu 31 (all in wgpu.h; webgpu.h is
+unchanged):
+
+- `WGPUFormatCapabilities` is a proper chain node (an embedded
+  `WGPUChainedStruct`, sType `WGPUSType_FormatCapabilities`): it compiles
+  on its own and chains in `WGPUDawnFormatCapabilities.nextInChain`.
+- Five more `WGPUNativeFeature`s: `UnrestrictedBytesPerRow`,
+  `ComputePipelineSubgroupSize`, `DebugPrintf`, `RayTracingPipelinesIndirect`
+  and `RayTracingInvocationReorder` (the last two are experimental: they
+  need the opt-in described above).
+- `WGPUNativeBufferUsage_BlasInput` / `_TlasInput` and
+  `WGPUNativeShaderStage_Task` / `_Mesh` / `_RayGeneration` / `_AnyHit` /
+  `_ClosestHit` / `_Miss` live in the upper 32 bits of their flags, clear
+  of the standard bits. `WGPUBufferUsage_TexelBuffer` stays rejected.
+- `WGPUInstanceFlag_DebugPrintf` (needs the `DebugPrintf` feature on the
+  device); `WGPUNativeDownlevelFlags_LinearInterpolation` and
+  `_ArbitraryBindingViewDimensions` (the flags are wgpu-types' 28 bits,
+  bit for bit).
+- `WGPUNativeSurfaceColorSpace_ExtendedDisplayP3` and `_PassThrough`. The
+  standard chain's DisplayP3 + Extended selects the extended-range
+  Display-P3 (it used to fall back to extended sRGB).
+  `WGPUSurfaceCapabilitiesColorSpaces` (chained in
+  `WGPUSurfaceCapabilities.nextInChain`) reports the color spaces of each
+  format; free the array with
+  `wgpuSurfaceCapabilitiesColorSpacesFreeMembers`.
+  `wgpuSurfacePresentWithDamage` presents, declaring the rectangles that
+  changed.
+- `WGPUNativeTextureUses_DepthRead` / `_DepthWrite` / `_StencilRead` /
+  `_StencilWrite`: the depth-only and stencil-only uses, beside the
+  combined ones. The texture uses are mapped by name (their numbers
+  differ from wgpu-types').
+- `WGPUVulkanBackendOptionsExtras` (swapchain kind: native, DXGI from an
+  HWND or from a visual; Agility SDK of the interop device) and
+  `WGPUDx12BackendOptionsExtras` (Agility SDK: version, directory,
+  fallback or error), chained on the instance descriptor. Both are read
+  whether or not a `WGPUInstanceExtras` is chained.
+- Ray tracing: `WGPUAccelerationStructureBindingLayout` (chained on
+  `WGPUBindGroupLayoutEntry`) and `WGPUAccelerationStructureBindingEntry`
+  (chained on `WGPUBindGroupEntry`: one TLAS, or an array) bind TLAS.
+  `wgpuDeviceCreateRayTracingPipeline` takes the ray generation, miss and
+  intersection shader groups, the recursion depth and a cache: NULL on
+  failure, the cause goes to the device error handler (an out-of-range
+  index of the pipeline's bind group layout lookup is reported the same
+  way). The ray tracing pass encoder (`wgpuCommandEncoderBeginRayTracingPass`,
+  set pipeline / bind group / immediates, `TraceRays`, `TraceRaysIndirect`,
+  debug groups, `End`) must be ended before the encoder finishes, like a
+  compute pass. A TLAS instance
+  carries its intersection shader group and its flags
+  (`WGPUNativeAsInstanceFlags`); an acceleration structure may be built
+  with `WGPUNativeAsFlags_UseTransform` or `_AllowRayHitVertexReturn`.
+  `wgpuQueueCompactBlas` compacts a built BLAS (NULL on failure, reported);
+  `wgpuAdapterGetRayTracingInvocationReorderMode` tells whether the adapter
+  can reorder invocations. All of it needs the experimental opt-in and the
+  RayTracingPipelines feature on the device; creating and binding
+  acceleration structures needs the ray-tracing limits too
+  (`WGPUNativeLimits` fields: request the adapter's values back) and the
+  RayQuery feature. A ray tracing pass begun on a device without the
+  RayTracingPipelines feature is created, and finishing the encoder reports
+  the missing feature.
+- `wgpuComputePipelineGetSubgroupSize`: the subgroup size of a compute
+  pipeline, 0 when the `ComputePipelineSubgroupSize` feature is not enabled
+  on the device.
+- `wgpuComputePassEncoderTransitionResources`: buffer and texture-view
+  transitions inside a compute pass (`WGPUNativeTextureViewTransition`),
+  with the states of the encoder-level transitions.
+- `wgpuAdapterIsSurfaceSupported` / `wgpuDeviceIsSurfaceSupported`:
+  whether the adapter can present to a surface.
+- `wgpuTextureMarkExternallyInitialized`: the whole texture counts as
+  initialized — the caller guarantees its content is.
+- `wgpuAdapterValidateDeviceDescriptor` (NULL = the default descriptor) and
+  `wgpuDeviceValidateTextureDescriptor`: the checks of the creation calls,
+  without creating anything. A refusal is logged and answered through the
+  status; no error handler runs.
+- `wgpuBufferGetNativeMetalBuffer`: the `MTLBuffer` of a buffer (Apple
+  platforms, Metal backend; NULL elsewhere). Ownership stays with the
+  packer.
+- `WGPUInternalCounters` has a 19th counter, `IndirectCommandBufferMemory`.
+
 Standard webgpu.h capabilities wired from wgpu 31 (no header change):
 
 - `WGPUFeatureName_CoreFeaturesAndLimits` and
@@ -240,10 +318,10 @@ wgpu-core/wgpu-types 31.0.1):
   groups. Requires the ExternalTextures feature. The web-only
   copy_external_image_to_texture has no native equivalent (its sources
   are web_sys types — documented limitation).
-- Diagnostics: `wgpuAdapterGetDownlevelCapabilities` (26
+- Diagnostics: `wgpuAdapterGetDownlevelCapabilities` (28
   WGPUNativeDownlevelFlags bits bit-for-bit + shader model),
   `wgpuAdapterGetPresentationTimestamp` (ns, 0 = invalid),
-  `wgpuDeviceGetInternalCounters` (18 live resource/memory counters —
+  `wgpuDeviceGetInternalCounters` (19 live resource/memory counters —
   the wgpu-types `counters` feature is enabled in this build) and
   `wgpuDeviceGetAllocatorReport` (totals + allocation/block counts;
   per-allocation detail is a documented follow-up).
@@ -253,9 +331,9 @@ wgpu-core/wgpu-types 31.0.1):
   sub-allocation block size range).
 - `WGPURequestAdapterOptionsExtras.applyLimitBuckets`: fingerprinting
   mitigation through wgt's limit bucketing.
-- Metal interop covers device, queue and texture. Buffer raw handle
-  access (`MTLBuffer`) is not relayed by this packer yet; texture-view
-  and surface raw handles have no public accessor in wgpu-hal 31.
+- Metal interop covers device, queue, texture and buffer
+  (`wgpuBufferGetNativeMetalBuffer`); texture-view and surface raw
+  handles have no public accessor in wgpu-hal 31.
 - Pipeline caches: `wgpuDeviceCreatePipelineCache` (seed data +
   fallback), `wgpuPipelineCacheGetData` (two-call), `wgpuPipelineCacheAddRef`
   / `wgpuPipelineCacheRelease`.
@@ -268,8 +346,8 @@ wgpu-core/wgpu-types 31.0.1):
   `wgpuCommandEncoderMarkAccelerationStructuresBuilt`,
   `wgpuBlasPrepareCompactAsync` (C callback + userdata) and
   `wgpuBlasReadyForCompaction`. Ray QUERY happens in shaders (RayQuery);
-  ray tracing pipelines are not relayed by this packer yet. The 7 RT limits
-  are WGPUNativeLimits fields.
+  ray tracing pipelines, passes and TLAS bindings are exposed too (see
+  above). The 8 ray-tracing limits are WGPUNativeLimits fields.
 
 ## 6. Unimplemented functions
 
