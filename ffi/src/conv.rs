@@ -523,6 +523,9 @@ fn trace_from_extras(extras: Option<&native::WGPUDeviceExtras>) -> wgt::Trace {
     }
 }
 
+/// Maps a `WGPUDeviceDescriptor`. `Err` is the rejection channel of the
+/// device request path: the callback is settled with an error status
+/// instead of a panic. No descriptor is rejected today.
 #[inline]
 pub(crate) unsafe fn map_device_descriptor<'a>(
     des: &native::WGPUDeviceDescriptor,
@@ -834,22 +837,74 @@ pub fn map_required_limits(
             wgt_limits.max_binding_array_sampler_elements_per_shader_stage =
                 limits.maxBindingArraySamplerElementsPerShaderStage;
         }
+        // Every limit is read on its own: a chain that sets one must leave
+        // the others at their base value.
         if limits.maxMultiviewViewCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_multiview_view_count = limits.maxMultiviewViewCount;
+        }
+        if limits.maxTaskWorkgroupTotalCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_workgroup_total_count = limits.maxTaskWorkgroupTotalCount;
+        }
+        if limits.maxTaskWorkgroupsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_workgroups_per_dimension = limits.maxTaskWorkgroupsPerDimension;
+        }
+        if limits.maxMeshWorkgroupTotalCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_workgroup_total_count = limits.maxMeshWorkgroupTotalCount;
+        }
+        if limits.maxMeshWorkgroupsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_workgroups_per_dimension = limits.maxMeshWorkgroupsPerDimension;
+        }
+        if limits.maxTaskInvocationsPerWorkgroup != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_invocations_per_workgroup = limits.maxTaskInvocationsPerWorkgroup;
+        }
+        if limits.maxTaskInvocationsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_invocations_per_dimension = limits.maxTaskInvocationsPerDimension;
+        }
+        if limits.maxMeshInvocationsPerWorkgroup != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_invocations_per_workgroup = limits.maxMeshInvocationsPerWorkgroup;
+        }
+        if limits.maxMeshInvocationsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_invocations_per_dimension = limits.maxMeshInvocationsPerDimension;
+        }
+        if limits.maxTaskPayloadSize != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_payload_size = limits.maxTaskPayloadSize;
+        }
+        if limits.maxMeshOutputVertices != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_output_vertices = limits.maxMeshOutputVertices;
+        }
+        if limits.maxMeshOutputPrimitives != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_output_primitives = limits.maxMeshOutputPrimitives;
+        }
+        if limits.maxMeshOutputLayers != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_output_layers = limits.maxMeshOutputLayers;
+        }
+        if limits.maxMeshMultiviewViewCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_multiview_view_count = limits.maxMeshMultiviewViewCount;
-
+        }
+        if limits.maxBlasPrimitiveCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_blas_primitive_count = limits.maxBlasPrimitiveCount;
+        }
+        if limits.maxBlasGeometryCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_blas_geometry_count = limits.maxBlasGeometryCount;
+        }
+        if limits.maxTlasInstanceCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_tlas_instance_count = limits.maxTlasInstanceCount;
+        }
+        if limits.maxAccelerationStructuresPerShaderStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_acceleration_structures_per_shader_stage =
+                limits.maxAccelerationStructuresPerShaderStage;
+        }
+        if limits.maxBuffersAndAccelerationStructuresPerShaderStage
+            != native::WGPU_LIMIT_U32_UNDEFINED
+        {
+            wgt_limits.max_buffers_and_acceleration_structures_per_shader_stage =
+                limits.maxBuffersAndAccelerationStructuresPerShaderStage;
+        }
+        if limits.maxRayDispatchCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_ray_dispatch_count = limits.maxRayDispatchCount;
+        }
+        if limits.maxRayRecursionDepth != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_ray_recursion_depth = limits.maxRayRecursionDepth;
         }
     }
     if let Some(compat) = compat {
@@ -1359,9 +1414,10 @@ pub fn map_stencil_face_state(
 /// and defined, otherwise derived from the dimension type (1D / 3D /
 /// multisample -> 2D; 2D -> 2DArray beyond one layer) — the same rule
 /// wgpu-core applies when it derives the dimension itself. The chained
-/// value is also relayed to wgpu-core in `wgt::TextureDescriptor`; this
-/// resolution serves the surface textures and the adapters that report no
-/// binding view dimension (`ARBITRARY_BINDING_VIEW_DIMENSIONS`).
+/// value is also relayed to wgpu-core in `wgt::TextureDescriptor`, which
+/// keeps a resolved dimension only on adapters without the arbitrary
+/// binding view dimensions capability (`ARBITRARY_BINDING_VIEW_DIMENSIONS`);
+/// this resolution serves the surface textures and every other adapter.
 pub fn resolve_texture_binding_view_dimension(
     dimension: native::WGPUTextureDimension,
     sample_count: u32,
@@ -2644,22 +2700,14 @@ mod tests {
         assert_eq!(map_texture_format(native), Some(wgt::TextureFormat::P010));
     }
 
-    #[test]
-    fn limits_in_and_out_walk_full_chain_both_orders() {
-        let mut base = wgt::Limits::default();
-        base.max_storage_buffers_in_vertex_stage = 1;
-        base.max_storage_textures_in_vertex_stage = 2;
-        base.max_storage_buffers_in_fragment_stage = 3;
-        base.max_storage_textures_in_fragment_stage = 4;
-        base.max_non_sampler_bindings = 100;
-
-        // IN order 1: compat -> native
-        let native_in = native::WGPUNativeLimits {
+    /// A WGPUNativeLimits chain node with every limit undefined.
+    fn undefined_native_limits() -> native::WGPUNativeLimits {
+        native::WGPUNativeLimits {
             chain: native::WGPUChainedStruct {
                 next: std::ptr::null_mut(),
                 sType: native::WGPUSType_NativeLimits,
             },
-            maxNonSamplerBindings: 256,
+            maxNonSamplerBindings: native::WGPU_LIMIT_U32_UNDEFINED,
             maxBindingArrayElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
             maxBindingArraySamplerElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
             maxMultiviewViewCount: native::WGPU_LIMIT_U32_UNDEFINED,
@@ -2683,7 +2731,21 @@ mod tests {
             maxBuffersAndAccelerationStructuresPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
             maxRayDispatchCount: native::WGPU_LIMIT_U32_UNDEFINED,
             maxRayRecursionDepth: native::WGPU_LIMIT_U32_UNDEFINED,
-        };
+        }
+    }
+
+    #[test]
+    fn limits_in_and_out_walk_full_chain_both_orders() {
+        let mut base = wgt::Limits::default();
+        base.max_storage_buffers_in_vertex_stage = 1;
+        base.max_storage_textures_in_vertex_stage = 2;
+        base.max_storage_buffers_in_fragment_stage = 3;
+        base.max_storage_textures_in_fragment_stage = 4;
+        base.max_non_sampler_bindings = 100;
+
+        // IN order 1: compat -> native
+        let mut native_in = undefined_native_limits();
+        native_in.maxNonSamplerBindings = 256;
         let compat_in = native::WGPUCompatibilityModeLimits {
             chain: native::WGPUChainedStruct {
                 next: std::ptr::addr_of!(native_in.chain).cast_mut(),
@@ -2784,6 +2846,108 @@ mod tests {
         assert_eq!(
             desc_named.default_queue.label,
             Some(std::borrow::Cow::Borrowed("main-queue"))
+        );
+    }
+
+    /// Regression: the 13 mesh-shader limits were nested under the
+    /// `maxMultiviewViewCount` override, so a chain that set only the
+    /// multiview count pushed every mesh limit to the chain's raw value
+    /// (`WGPU_LIMIT_U32_UNDEFINED` with the header defaults) and the device
+    /// request was rejected. Every native limit is read on its own, the
+    /// ray tracing ones included.
+    #[test]
+    fn native_limits_are_read_one_by_one() {
+        let base = wgt::Limits::default();
+        let mut native_limits = undefined_native_limits();
+        let mut limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+        limits.nextInChain = std::ptr::addr_of_mut!(native_limits.chain);
+
+        // The multiview count alone: the mesh limits keep their base values.
+        native_limits.maxMultiviewViewCount = 8;
+        let mapped =
+            unsafe { map_required_limits(&limits, base.clone(), Some(&native_limits), None) };
+        assert_eq!(mapped.max_multiview_view_count, 8);
+        assert_eq!(mapped.max_mesh_multiview_view_count, base.max_mesh_multiview_view_count);
+        assert_eq!(mapped.max_mesh_output_vertices, base.max_mesh_output_vertices);
+        assert_eq!(mapped.max_task_workgroup_total_count, base.max_task_workgroup_total_count);
+
+        // A mesh limit and two ray tracing limits, each on its own.
+        native_limits = undefined_native_limits();
+        native_limits.maxMeshOutputVertices = 256;
+        native_limits.maxTlasInstanceCount = 4096;
+        native_limits.maxRayRecursionDepth = 2;
+        let mapped =
+            unsafe { map_required_limits(&limits, base.clone(), Some(&native_limits), None) };
+        assert_eq!(mapped.max_mesh_output_vertices, 256);
+        assert_eq!(mapped.max_tlas_instance_count, 4096);
+        assert_eq!(mapped.max_ray_recursion_depth, 2);
+        assert_eq!(mapped.max_multiview_view_count, base.max_multiview_view_count);
+        assert_eq!(mapped.max_mesh_output_primitives, base.max_mesh_output_primitives);
+        assert_eq!(mapped.max_blas_primitive_count, base.max_blas_primitive_count);
+        assert_eq!(mapped.max_ray_dispatch_count, base.max_ray_dispatch_count);
+
+        // Every native limit set to a distinct value: each one is read
+        // (requiredLimits), and the whole set comes back (GetLimits).
+        let mut all = undefined_native_limits();
+        all.maxNonSamplerBindings = 1;
+        all.maxBindingArrayElementsPerShaderStage = 2;
+        all.maxBindingArraySamplerElementsPerShaderStage = 3;
+        all.maxMultiviewViewCount = 4;
+        all.maxTaskWorkgroupTotalCount = 5;
+        all.maxTaskWorkgroupsPerDimension = 6;
+        all.maxMeshWorkgroupTotalCount = 7;
+        all.maxMeshWorkgroupsPerDimension = 8;
+        all.maxTaskInvocationsPerWorkgroup = 9;
+        all.maxTaskInvocationsPerDimension = 10;
+        all.maxMeshInvocationsPerWorkgroup = 11;
+        all.maxMeshInvocationsPerDimension = 12;
+        all.maxTaskPayloadSize = 13;
+        all.maxMeshOutputVertices = 14;
+        all.maxMeshOutputPrimitives = 15;
+        all.maxMeshOutputLayers = 16;
+        all.maxMeshMultiviewViewCount = 17;
+        all.maxBlasPrimitiveCount = 18;
+        all.maxBlasGeometryCount = 19;
+        all.maxTlasInstanceCount = 20;
+        all.maxAccelerationStructuresPerShaderStage = 21;
+        all.maxBuffersAndAccelerationStructuresPerShaderStage = 22;
+        all.maxRayDispatchCount = 23;
+        all.maxRayRecursionDepth = 24;
+        let mapped = unsafe { map_required_limits(&limits, base, Some(&all), None) };
+        let mut out = undefined_native_limits();
+        let mut out_limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+        out_limits.nextInChain = std::ptr::addr_of_mut!(out.chain);
+        write_limits_struct(mapped, &mut out_limits);
+        macro_rules! check {
+            ($($c:ident => $r:ident),* $(,)?) => {
+                $( assert_eq!(out.$c, all.$c, stringify!($c)); )*
+            };
+        }
+        check!(
+            maxNonSamplerBindings => max_non_sampler_bindings,
+            maxBindingArrayElementsPerShaderStage => max_binding_array_elements_per_shader_stage,
+            maxBindingArraySamplerElementsPerShaderStage => max_binding_array_sampler_elements_per_shader_stage,
+            maxMultiviewViewCount => max_multiview_view_count,
+            maxTaskWorkgroupTotalCount => max_task_workgroup_total_count,
+            maxTaskWorkgroupsPerDimension => max_task_workgroups_per_dimension,
+            maxMeshWorkgroupTotalCount => max_mesh_workgroup_total_count,
+            maxMeshWorkgroupsPerDimension => max_mesh_workgroups_per_dimension,
+            maxTaskInvocationsPerWorkgroup => max_task_invocations_per_workgroup,
+            maxTaskInvocationsPerDimension => max_task_invocations_per_dimension,
+            maxMeshInvocationsPerWorkgroup => max_mesh_invocations_per_workgroup,
+            maxMeshInvocationsPerDimension => max_mesh_invocations_per_dimension,
+            maxTaskPayloadSize => max_task_payload_size,
+            maxMeshOutputVertices => max_mesh_output_vertices,
+            maxMeshOutputPrimitives => max_mesh_output_primitives,
+            maxMeshOutputLayers => max_mesh_output_layers,
+            maxMeshMultiviewViewCount => max_mesh_multiview_view_count,
+            maxBlasPrimitiveCount => max_blas_primitive_count,
+            maxBlasGeometryCount => max_blas_geometry_count,
+            maxTlasInstanceCount => max_tlas_instance_count,
+            maxAccelerationStructuresPerShaderStage => max_acceleration_structures_per_shader_stage,
+            maxBuffersAndAccelerationStructuresPerShaderStage => max_buffers_and_acceleration_structures_per_shader_stage,
+            maxRayDispatchCount => max_ray_dispatch_count,
+            maxRayRecursionDepth => max_ray_recursion_depth,
         );
     }
 

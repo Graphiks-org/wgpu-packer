@@ -177,9 +177,10 @@ pub unsafe extern "C" fn wgpuTextureGetTextureBindingViewDimension(
         || {
 
         // The chained webgpu.h WGPUTextureBindingViewDimension is relayed to
-        // wgpu-core, which resolves and validates it at creation. Adapters
-        // with arbitrary binding view dimensions report none: the value
-        // resolved packer-side at creation stands in for them.
+        // wgpu-core, which keeps a resolved dimension only on adapters
+        // without the arbitrary binding view dimensions capability (GLES
+        // class). Elsewhere, and for a texture whose creation failed, the
+        // value resolved packer-side at creation is reported.
         let texture = texture.as_ref().expect("invalid texture");
         texture
             .inner

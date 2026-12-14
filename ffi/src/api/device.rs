@@ -1032,15 +1032,17 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
                 })
                 .collect(),
             // webgpu.h: the binding view dimension arrives chained
-            // (WGPUSType_TextureBindingViewDimension); wgpu-core validates
-            // it (layer count per dimension) and derives it when absent.
+            // (WGPUSType_TextureBindingViewDimension). wgpu-core validates
+            // its layer count and keeps it only on adapters without the
+            // arbitrary binding view dimensions capability (GLES class);
+            // Metal, DX12 and Vulkan adapters have it.
             texture_binding_view_dimension: chained_texture_binding_view_dimension(descriptor)
                 .and_then(conv::map_texture_view_dimension),
         };
 
-        // Packer-side twin of the same resolution: reported when wgpu-core
-        // resolves none for the texture (adapters with arbitrary binding
-        // view dimensions).
+        // Packer-side resolution (explicit value, else the derivation rule):
+        // what wgpuTextureGetTextureBindingViewDimension reports when
+        // wgpu-core kept none.
         let texture_binding_view_dimension = conv::resolve_texture_binding_view_dimension(
             descriptor.dimension,
             descriptor.sampleCount,

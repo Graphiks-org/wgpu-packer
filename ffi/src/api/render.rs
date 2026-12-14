@@ -51,9 +51,10 @@ impl std::error::Error for MaxDrawCountExceeded {}
 /// any other size, 0 included, is relayed as is — wgpu 31 accepts an empty
 /// vertex or index binding.
 fn map_binding_size(size: u64) -> Option<u64> {
-    match size {
-        conv::WGPU_WHOLE_SIZE => None,
-        _ => Some(size),
+    if size == conv::WGPU_WHOLE_SIZE {
+        None
+    } else {
+        Some(size)
     }
 }
 

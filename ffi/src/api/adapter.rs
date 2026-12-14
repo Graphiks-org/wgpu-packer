@@ -204,8 +204,10 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
 
         let (desc, device_lost_handler, device_lost_mode, error_callback) = match descriptor {
             Some(descriptor) => {
-                // Any descriptor mapping rejection settles the callback with an
-                // error status rather than panicking out of the request path.
+                // A descriptor rejection settles the callback with an error
+                // status instead of a panic out of the request path (the
+                // caller's callback would stay unsettled). No descriptor is
+                // rejected today.
                 let (desc, error_callback) = match follow_chain!(
                     map_device_descriptor((descriptor, base_limits),
                     WGPUSType_DeviceExtras => native::WGPUDeviceExtras,

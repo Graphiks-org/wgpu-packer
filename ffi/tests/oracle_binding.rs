@@ -128,19 +128,24 @@ impl ReportedErrors {
     }
 }
 
-/// Requests a device on `adapter` whose uncaptured errors are collected in
-/// the returned `ReportedErrors` (synchronous, AllowSpontaneous).
+/// Requests a device on `adapter` with `descriptor` (synchronous,
+/// AllowSpontaneous), collecting the uncaptured errors of the device.
+/// Returns the request status and the device (null on error).
 ///
 /// SAFETY: the collector must outlive the device.
-unsafe fn request_device_collecting_errors(adapter: WGPUAdapter) -> (WGPUDevice, ReportedErrors) {
+unsafe fn request_device_with_collected_errors(
+    adapter: WGPUAdapter,
+    descriptor: &mut WGPUDeviceDescriptor,
+) -> (WGPURequestDeviceStatus, WGPUDevice, ReportedErrors) {
     unsafe extern "C" fn on_device(
-        _status: WGPURequestDeviceStatus,
+        status: WGPURequestDeviceStatus,
         device: WGPUDevice,
         _message: WGPUStringView,
         userdata1: *mut core::ffi::c_void,
-        _u2: *mut core::ffi::c_void,
+        userdata2: *mut core::ffi::c_void,
     ) {
-        *(userdata1 as *mut usize) = device as usize;
+        *(userdata1 as *mut usize) = status as usize;
+        *(userdata2 as *mut usize) = device as usize;
     }
     unsafe extern "C" fn on_uncaptured_error(
         _device: *const WGPUDevice,
@@ -154,19 +159,34 @@ unsafe fn request_device_collecting_errors(adapter: WGPUAdapter) -> (WGPUDevice,
         sink.lock().unwrap().push((typ, text));
     }
     let errors = ReportedErrors::default();
-    let mut slot: usize = 0;
-    let mut desc = zeroed::<WGPUDeviceDescriptor>();
-    desc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured_error);
+    let mut status_slot: usize = usize::MAX;
+    let mut device_slot: usize = 0;
+    descriptor.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured_error);
     // The heap allocation of `errors`' Arc, kept alive by the collector.
-    desc.uncapturedErrorCallbackInfo.userdata1 =
+    descriptor.uncapturedErrorCallbackInfo.userdata1 =
         Arc::as_ptr(&errors.0) as *mut core::ffi::c_void;
-    desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    descriptor.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
     let mut cb_info = zeroed::<WGPURequestDeviceCallbackInfo>();
     cb_info.mode = WGPUCallbackMode_AllowSpontaneous;
     cb_info.callback = Some(on_device);
-    cb_info.userdata1 = &mut slot as *mut usize as *mut core::ffi::c_void;
-    wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
-    (slot as WGPUDevice, errors)
+    cb_info.userdata1 = &mut status_slot as *mut usize as *mut core::ffi::c_void;
+    cb_info.userdata2 = &mut device_slot as *mut usize as *mut core::ffi::c_void;
+    wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(descriptor), cb_info);
+    let status = match status_slot {
+        usize::MAX => WGPURequestDeviceStatus_Error,
+        status => status as WGPURequestDeviceStatus,
+    };
+    (status, device_slot as WGPUDevice, errors)
+}
+
+/// Requests a device on `adapter` whose uncaptured errors are collected in
+/// the returned `ReportedErrors` (synchronous, AllowSpontaneous).
+///
+/// SAFETY: the collector must outlive the device.
+unsafe fn request_device_collecting_errors(adapter: WGPUAdapter) -> (WGPUDevice, ReportedErrors) {
+    let mut descriptor = zeroed::<WGPUDeviceDescriptor>();
+    let (_status, device, errors) = request_device_with_collected_errors(adapter, &mut descriptor);
+    (device, errors)
 }
 
 /// A `WGPUTextureDescriptor` carrying the `WGPU_TEXTURE_DESCRIPTOR_INIT`
@@ -371,8 +391,7 @@ fn device_request_buffer_map_and_lifecycle() {
 #[test]
 fn get_proc_address_and_instance_features() {
     unsafe {
-        // Every function declared in the headers is resolvable (resolving
-        // is not calling, cf. GUIDE §6).
+        // Every function declared in the headers is resolvable by name.
         for name in [
             "wgpuCreateInstance",
             "wgpuBufferMapAsync",
@@ -1522,6 +1541,71 @@ fn texture_view_swizzle_chain_is_honoured() {
     }
 }
 
+/// With the TextureComponentSwizzle feature requested, a non-identity
+/// swizzle is accepted: nothing reported, a real view. Skipped without an
+/// adapter that has the feature.
+#[test]
+fn texture_view_swizzle_with_the_feature_is_accepted() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let adapter = adapters.iter().copied().find(|&adapter| {
+            wgpu_packer::wgpuAdapterHasFeature(
+                adapter,
+                WGPUFeatureName_TextureComponentSwizzle,
+            ) == 1
+        });
+        let Some(adapter) = adapter else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        let mut feature = WGPUFeatureName_TextureComponentSwizzle;
+        let mut fdesc = zeroed::<WGPUDeviceDescriptor>();
+        fdesc.requiredFeatures = &feature;
+        fdesc.requiredFeatureCount = 1;
+        let (_status, device, errors) = request_device_with_collected_errors(adapter, &mut fdesc);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut tdesc = texture_descriptor_defaults();
+        tdesc.usage = WGPUTextureUsage_TextureBinding;
+        tdesc.size = WGPUExtent3D {
+            width: 4,
+            height: 4,
+            depthOrArrayLayers: 1,
+        };
+        tdesc.format = WGPUTextureFormat_RGBA8Unorm;
+        let texture = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&tdesc));
+        assert!(!texture.is_null(), "{}", errors.describe());
+
+        // Channel swap, and constant channels.
+        let swapped = create_swizzled_view(
+            texture,
+            WGPUComponentSwizzle_B,
+            WGPUComponentSwizzle_G,
+            WGPUComponentSwizzle_R,
+            WGPUComponentSwizzle_A,
+        );
+        let constants = create_swizzled_view(
+            texture,
+            WGPUComponentSwizzle_Zero,
+            WGPUComponentSwizzle_One,
+            WGPUComponentSwizzle_Undefined,
+            WGPUComponentSwizzle_A,
+        );
+        assert!(!swapped.is_null() && !constants.is_null());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        wgpu_packer::wgpuTextureViewRelease(constants);
+        wgpu_packer::wgpuTextureViewRelease(swapped);
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// Creates a view of `texture` with the given chained
 /// WGPUTextureComponentSwizzleDescriptor.
 unsafe fn create_swizzled_view(
@@ -2399,14 +2483,21 @@ fn render_bundle_debug_markers_and_unbalanced_pop() {
             wgpu_packer::wgpuRenderBundleEncoderPopDebugGroup(balanced);
         });
         let bundle = wgpu_packer::wgpuRenderBundleEncoderFinish(balanced, Some(&bundle_desc));
+        // A marker has no observable effect of its own: its relay shows on a
+        // finished encoder, where the call reaches wgpu-core's encoder
+        // accessor and its refusal is the contained panic recorded here (a
+        // no-op would record nothing).
+        let (_, panics) = contained_panics(|| {
+            wgpu_packer::wgpuRenderBundleEncoderInsertDebugMarker(balanced, sv(b"late"));
+        });
         wgpu_packer::wgpuRenderBundleEncoderRelease(balanced);
+        assert_eq!(panics.len(), 1, "the marker call reaches the encoder: {panics:?}");
         assert!(!bundle.is_null(), "{}", errors.describe());
         assert_eq!(errors.count(), 0, "{}", errors.describe());
         wgpu_packer::wgpuRenderBundleRelease(bundle);
 
-        // A pop without a push: wgpu-core's validation at finish. Content
-        // validation is a record-time error: finish still returns a bundle
-        // (invalid), exactly like any other invalid content.
+        // A pop without a push: wgpu-core's validation at finish. An invalid
+        // bundle is still returned; its execution would report the error.
         let unbalanced = wgpu_packer::wgpuDeviceCreateRenderBundleEncoder(device, Some(&desc));
         assert!(!unbalanced.is_null());
         without_contained_panics(|| {
@@ -2436,7 +2527,9 @@ fn render_bundle_debug_markers_and_unbalanced_pop() {
 /// A vertex or index binding of size 0 is a valid binding for wgpu 31
 /// (wgpu-core relocates it to the end of the buffer): accepted on a render
 /// pass and on a render bundle encoder, with nothing reported and no call
-/// dropped by a contained panic.
+/// dropped by a contained panic. A render pass is validated when its
+/// encoder finishes; a binding past the end of the buffer is the control
+/// that shows the validation ran.
 #[test]
 fn zero_size_vertex_and_index_bindings_are_accepted() {
     unsafe {
@@ -2497,8 +2590,15 @@ fn zero_size_vertex_and_index_bindings_are_accepted() {
         });
         wgpu_packer::wgpuRenderPassEncoderEnd(pass);
         wgpu_packer::wgpuRenderPassEncoderRelease(pass);
-        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        // A render pass is validated when its encoder finishes: the zero-size
+        // bindings come out clean there.
+        without_contained_panics(|| {
+            let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+            assert!(!commands.is_null(), "{}", errors.describe());
+            wgpu_packer::wgpuCommandBufferRelease(commands);
+        });
         wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
 
         // Render bundle encoder.
         let mut color_format = WGPUTextureFormat_RGBA8Unorm;
@@ -2526,6 +2626,28 @@ fn zero_size_vertex_and_index_bindings_are_accepted() {
         assert_eq!(errors.count(), 0, "{}", errors.describe());
         wgpu_packer::wgpuRenderBundleRelease(bundle);
 
+        // Control: the same pass with a binding starting past the end of the
+        // buffer reports one error, and only at finish — the zero-size
+        // bindings above went through that validation.
+        let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
+        let pass = wgpu_packer::wgpuCommandEncoderBeginRenderPass(encoder, Some(&rdesc));
+        wgpu_packer::wgpuRenderPassEncoderSetVertexBuffer(pass, 0, buffer, 100, 0);
+        wgpu_packer::wgpuRenderPassEncoderEnd(pass);
+        wgpu_packer::wgpuRenderPassEncoderRelease(pass);
+        assert_eq!(errors.count(), 0, "nothing reported before finish");
+        let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        assert_eq!(errors.count(), 1, "exactly one error, at finish: {}", errors.describe());
+        assert_eq!(
+            errors.last_type(),
+            Some(WGPUErrorType_Validation),
+            "{}",
+            errors.describe()
+        );
+        if !commands.is_null() {
+            wgpu_packer::wgpuCommandBufferRelease(commands);
+        }
+
         wgpu_packer::wgpuTextureViewRelease(view);
         wgpu_packer::wgpuTextureRelease(target);
         wgpu_packer::wgpuBufferRelease(buffer);
@@ -2533,6 +2655,25 @@ fn zero_size_vertex_and_index_bindings_are_accepted() {
         release_adapters(&adapters);
         common::release_instance(instance);
     }
+}
+
+/// Positive control of the panic recorder: a panic contained by the FFI
+/// wrapper is recorded on the calling thread, once, and nothing is once
+/// disarmed.
+#[test]
+#[cfg(debug_assertions)] // the probe is a debug-only export
+fn contained_panic_recorder_records_a_contained_panic() {
+    let (probe, panics) = contained_panics(|| unsafe { wgpu_packer::wgpuDebugTriggerPanic() });
+    assert_eq!(probe, 1, "the probe panicked and the wrapper contained it");
+    assert_eq!(panics.len(), 1, "{panics:?}");
+    assert!(
+        panics[0].contains("probe orchestrated by the oracle"),
+        "{}",
+        panics[0]
+    );
+
+    let (_, again) = contained_panics(|| {});
+    assert!(again.is_empty(), "{again:?}");
 }
 
 /// CompatibilityModeLimits (4 per-stage storage limits) round-trips through
@@ -2549,6 +2690,7 @@ fn compatibility_mode_limits_get_and_request_device() {
             return;
         };
 
+        // Output direction: GetLimits fills the chain.
         let mut compat_out = zeroed::<WGPUCompatibilityModeLimits>();
         compat_out.chain.sType = WGPUSType_CompatibilityModeLimits;
         compat_out.maxStorageBuffersInVertexStage = WGPU_LIMIT_U32_UNDEFINED;
@@ -2567,41 +2709,15 @@ fn compatibility_mode_limits_get_and_request_device() {
         assert_ne!(compat_out.maxStorageBuffersInFragmentStage, WGPU_LIMIT_U32_UNDEFINED);
         assert_ne!(compat_out.maxStorageTexturesInFragmentStage, WGPU_LIMIT_U32_UNDEFINED);
 
-        unsafe extern "C" fn on_device(
-            status: WGPURequestDeviceStatus,
-            device: WGPUDevice,
-            _message: WGPUStringView,
-            userdata1: *mut core::ffi::c_void,
-            userdata2: *mut core::ffi::c_void,
-        ) {
-            *(userdata1 as *mut usize) = status as usize;
-            *(userdata2 as *mut usize) = device as usize;
-        }
-        unsafe extern "C" fn on_uncaptured(
-            _d: *const WGPUDevice,
-            _t: WGPUErrorType,
-            _m: WGPUStringView,
-            _u1: *mut core::ffi::c_void,
-            _u2: *mut core::ffi::c_void,
-        ) {
-        }
-
-        let mut status_slot: usize = usize::MAX;
-        let mut device_slot: usize = 0;
+        // Input direction: the adapter's limits, chain included, requested
+        // back.
         let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
         ddesc.requiredLimits = &adapter_limits;
         ddesc.defaultQueue.label = sv(b"test-queue");
-        ddesc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured);
-        ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        let mut cb = zeroed::<WGPURequestDeviceCallbackInfo>();
-        cb.mode = WGPUCallbackMode_AllowSpontaneous;
-        cb.callback = Some(on_device);
-        cb.userdata1 = &mut status_slot as *mut usize as *mut core::ffi::c_void;
-        cb.userdata2 = &mut device_slot as *mut usize as *mut core::ffi::c_void;
-        wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&ddesc), cb);
-        assert_eq!(status_slot, WGPURequestDeviceStatus_Success as usize);
-        let device = device_slot as WGPUDevice;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
         assert!(!device.is_null());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
 
         let mut dev_compat = zeroed::<WGPUCompatibilityModeLimits>();
         dev_compat.chain.sType = WGPUSType_CompatibilityModeLimits;
@@ -2627,6 +2743,174 @@ fn compatibility_mode_limits_get_and_request_device() {
             dev_compat.maxStorageTexturesInFragmentStage,
             compat_out.maxStorageTexturesInFragmentStage
         );
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// The CompatibilityModeLimits chain is read from requiredLimits. The
+/// per-stage limits are lowered below the adapter's: a device reporting
+/// the adapter's vertex-stage value proves the chain was applied —
+/// ignored, it would report the lowered value. wgpu-core then normalizes
+/// the four values to the maximum of the three (the WebGPU "a new device"
+/// steps): a vertex or fragment limit can only end up higher than the
+/// per-stage one, never lower.
+#[test]
+fn compatibility_mode_limits_are_read_from_required_limits() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        let mut compat = zeroed::<WGPUCompatibilityModeLimits>();
+        compat.chain.sType = WGPUSType_CompatibilityModeLimits;
+        compat.maxStorageBuffersInVertexStage = WGPU_LIMIT_U32_UNDEFINED;
+        compat.maxStorageTexturesInVertexStage = WGPU_LIMIT_U32_UNDEFINED;
+        compat.maxStorageBuffersInFragmentStage = WGPU_LIMIT_U32_UNDEFINED;
+        compat.maxStorageTexturesInFragmentStage = WGPU_LIMIT_U32_UNDEFINED;
+        let mut required = zeroed::<WGPULimits>();
+        required.nextInChain = &mut compat.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut required)),
+            WGPUStatus_Success
+        );
+
+        // Lower the per-stage limits; the chain keeps the adapter's values.
+        if required.maxStorageBuffersPerShaderStage == 0
+            || required.maxStorageTexturesPerShaderStage == 0
+        {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        }
+        required.maxStorageBuffersPerShaderStage -= 1;
+        required.maxStorageTexturesPerShaderStage -= 1;
+
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.requiredLimits = &required;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+        assert!(!device.is_null());
+
+        let mut dev_compat = zeroed::<WGPUCompatibilityModeLimits>();
+        dev_compat.chain.sType = WGPUSType_CompatibilityModeLimits;
+        let mut dev_limits = zeroed::<WGPULimits>();
+        dev_limits.nextInChain = &mut dev_compat.chain;
+        assert_eq!(
+            wgpu_packer::wgpuDeviceGetLimits(device, Some(&mut dev_limits)),
+            WGPUStatus_Success
+        );
+        assert_eq!(
+            dev_compat.maxStorageBuffersInVertexStage,
+            compat.maxStorageBuffersInVertexStage,
+            "the chain is read: the vertex-stage limit is the adapter's"
+        );
+        assert_eq!(dev_compat.maxStorageBuffersInFragmentStage, compat.maxStorageBuffersInFragmentStage);
+        assert_eq!(dev_compat.maxStorageTexturesInVertexStage, compat.maxStorageTexturesInVertexStage);
+        assert_eq!(dev_compat.maxStorageTexturesInFragmentStage, compat.maxStorageTexturesInFragmentStage);
+        // The normalization raises the per-stage limits to that maximum.
+        assert_eq!(
+            dev_limits.maxStorageBuffersPerShaderStage,
+            compat.maxStorageBuffersInVertexStage
+        );
+        assert_eq!(
+            dev_limits.maxStorageTexturesPerShaderStage,
+            compat.maxStorageTexturesInVertexStage
+        );
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A WGPUNativeLimits chain is read limit by limit: one that sets only the
+/// multiview count and the TLAS instance count used to push every mesh
+/// limit to `WGPU_LIMIT_U32_UNDEFINED` and get the device request
+/// rejected. The request succeeds, the device reports both values, and
+/// nothing is reported.
+#[test]
+fn native_limits_are_read_from_required_limits() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        let mut adapter_native = zeroed::<WGPUNativeLimits>();
+        adapter_native.chain.sType = WGPUSType_NativeLimits;
+        let mut adapter_limits = zeroed::<WGPULimits>();
+        adapter_limits.nextInChain = &mut adapter_native.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut adapter_limits)),
+            WGPUStatus_Success
+        );
+
+        // Everything undefined but two limits: the header INIT defaults.
+        let mut native = zeroed::<WGPUNativeLimits>();
+        native.chain.sType = WGPUSType_NativeLimits;
+        native.maxNonSamplerBindings = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxBindingArrayElementsPerShaderStage = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxBindingArraySamplerElementsPerShaderStage = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMultiviewViewCount = adapter_native.maxMultiviewViewCount;
+        native.maxTaskWorkgroupTotalCount = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxTaskWorkgroupsPerDimension = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshWorkgroupTotalCount = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshWorkgroupsPerDimension = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxTaskInvocationsPerWorkgroup = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxTaskInvocationsPerDimension = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshInvocationsPerWorkgroup = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshInvocationsPerDimension = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxTaskPayloadSize = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshOutputVertices = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshOutputPrimitives = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshOutputLayers = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxMeshMultiviewViewCount = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxBlasPrimitiveCount = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxBlasGeometryCount = WGPU_LIMIT_U32_UNDEFINED;
+        // Below the adapter's value when the adapter has one: the device
+        // must report the requested value, not the adapter's.
+        native.maxTlasInstanceCount = adapter_native.maxTlasInstanceCount.min(1024);
+        native.maxAccelerationStructuresPerShaderStage = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxBuffersAndAccelerationStructuresPerShaderStage = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxRayDispatchCount = WGPU_LIMIT_U32_UNDEFINED;
+        native.maxRayRecursionDepth = WGPU_LIMIT_U32_UNDEFINED;
+
+        // The adapter's standard limits carry the chain.
+        let mut required = adapter_limits;
+        required.nextInChain = &mut native.chain;
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.requiredLimits = &required;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(
+            status,
+            WGPURequestDeviceStatus_Success,
+            "{}",
+            errors.describe()
+        );
+        assert!(!device.is_null());
+
+        let mut dev_native = zeroed::<WGPUNativeLimits>();
+        dev_native.chain.sType = WGPUSType_NativeLimits;
+        let mut dev_limits = zeroed::<WGPULimits>();
+        dev_limits.nextInChain = &mut dev_native.chain;
+        assert_eq!(
+            wgpu_packer::wgpuDeviceGetLimits(device, Some(&mut dev_limits)),
+            WGPUStatus_Success
+        );
+        assert_eq!(dev_native.maxMultiviewViewCount, native.maxMultiviewViewCount);
+        assert_eq!(dev_native.maxTlasInstanceCount, native.maxTlasInstanceCount);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
 
         wgpu_packer::wgpuDeviceRelease(device);
         release_adapters(&adapters);
