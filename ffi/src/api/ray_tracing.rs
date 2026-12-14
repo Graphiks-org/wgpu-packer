@@ -400,10 +400,10 @@ pub unsafe extern "C" fn wgpuCommandEncoderBuildAccelerationStructures(
                                         transform: instance.transform,
                                         custom_data: instance.customData,
                                         mask: instance.mask,
-                                        // wgpu 31 fields the C descriptor does not carry yet:
-                                        // the previous behaviour (first intersection, no flag).
-                                        intersection_index: 0,
-                                        flags: wgt::AccelerationStructureInstanceFlags::empty(),
+                                        intersection_index: instance.intersectionIndex,
+                                        flags: wgt::AccelerationStructureInstanceFlags::from_bits_retain(
+                                            instance.flags as u8,
+                                        ),
                                     }
                                 })
                             })

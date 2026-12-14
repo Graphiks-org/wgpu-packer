@@ -1884,6 +1884,7 @@ pub unsafe extern "C" fn wgpuDeviceGetInternalCounters(
             TextureMemory: read!(texture_memory),
             AccelerationStructureMemory: read!(acceleration_structure_memory),
             MemoryAllocations: read!(memory_allocations),
+            IndirectCommandBufferMemory: read!(indirect_command_buffer_memory),
         };
     })
 }

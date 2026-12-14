@@ -2,6 +2,22 @@
 #include "webgpu.h"
 #include "wgpu.h"
 
+#include <stddef.h> /* offsetof */
+
+/* WGPUFormatCapabilities is a chain node (an embedded WGPUChainedStruct at
+ * offset 0, not a pointer to an undefined type): a negative array size
+ * fails the build on any C or C++ compiler, MSVC's default C mode included. */
+typedef char wgpu_probe_format_capabilities_is_chain_node[
+    (offsetof(WGPUFormatCapabilities, chain) == 0
+     && offsetof(WGPUFormatCapabilities, allowedUsages)
+            == offsetof(WGPUFormatCapabilities, chain) + sizeof(WGPUChainedStruct))
+        ? 1 : -1];
+typedef char wgpu_probe_tlas_instance_grows_at_the_end[
+    (offsetof(WGPUTlasInstance, intersectionIndex) > offsetof(WGPUTlasInstance, mask)
+     && offsetof(WGPUTlasInstance, flags)
+         > offsetof(WGPUTlasInstance, intersectionIndex))
+        ? 1 : -1];
+
 /* No `main` here: this TU is linked together with link_main.c, which owns
  * the entry point. It only proves the declarations are usable. */
 void wgpu_headers_compile_probe(void) {
@@ -16,4 +32,56 @@ void wgpu_headers_compile_probe(void) {
     WGPUTexelCopyTextureInfo copy_info = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     WGPUBufferDescriptor buffer_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
     (void)extent; (void)origin; (void)copy_info; (void)buffer_desc;
+
+    /* WGPUFormatCapabilities chains in the Dawn struct. */
+    WGPUFormatCapabilities format_caps = WGPU_FORMAT_CAPABILITIES_INIT;
+    format_caps.chain.sType = (WGPUSType)WGPUSType_FormatCapabilities;
+    format_caps.allowedUsages = WGPUTextureUsage_TextureBinding;
+    format_caps.flags = WGPUNativeFormatFeatureFlags_Filterable;
+    WGPUDawnFormatCapabilities dawn_caps;
+    dawn_caps.nextInChain = &format_caps.chain;
+    (void)dawn_caps;
+
+    /* A TLAS instance carries its intersection shader group and flags. */
+    WGPUTlasInstance instance = WGPU_TLAS_INSTANCE_INIT;
+    instance.intersectionIndex = 3;
+    instance.flags = (WGPUNativeAsInstanceFlags)(
+        WGPUNativeAsInstanceFlags_FrontFaceCCW | WGPUNativeAsInstanceFlags_ForceOpaque);
+    (void)instance;
+
+    /* The wgpu 31 native limits, counters, flags and stages. */
+    WGPUNativeLimits native_limits = WGPU_NATIVE_LIMITS_INIT;
+    native_limits.maxBindingArrayAccelerationStructureElementsPerShaderStage = 16;
+    WGPUInternalCounters counters;
+    counters.IndirectCommandBufferMemory = 0;
+    (void)native_limits; (void)counters;
+
+    WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
+                               | WGPUNativeBufferUsage_TlasInput;
+    WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task
+                             | WGPUNativeShaderStage_Mesh
+                             | WGPUNativeShaderStage_RayGeneration
+                             | WGPUNativeShaderStage_AnyHit
+                             | WGPUNativeShaderStage_ClosestHit
+                             | WGPUNativeShaderStage_Miss;
+    WGPUInstanceFlag instance_flags = WGPUInstanceFlag_DebugPrintf;
+    WGPUNativeDownlevelFlags downlevel = (WGPUNativeDownlevelFlags)(
+        WGPUNativeDownlevelFlags_LinearInterpolation
+        | WGPUNativeDownlevelFlags_ArbitraryBindingViewDimensions);
+    WGPUNativeSurfaceColorSpace color_space = WGPUNativeSurfaceColorSpace_ExtendedDisplayP3;
+    WGPUNativeTextureUses texture_uses = (WGPUNativeTextureUses)(
+        WGPUNativeTextureUses_DepthRead | WGPUNativeTextureUses_DepthWrite
+        | WGPUNativeTextureUses_StencilRead | WGPUNativeTextureUses_StencilWrite);
+    WGPUNativeAsFlags as_flags = (WGPUNativeAsFlags)(
+        WGPUNativeAsFlags_UseTransform | WGPUNativeAsFlags_AllowRayHitVertexReturn);
+    WGPUNativeFeature features[5] = {
+        WGPUNativeFeature_UnrestrictedBytesPerRow,
+        WGPUNativeFeature_ComputePipelineSubgroupSize,
+        WGPUNativeFeature_DebugPrintf,
+        WGPUNativeFeature_RayTracingPipelinesIndirect,
+        WGPUNativeFeature_RayTracingInvocationReorder,
+    };
+    color_space = WGPUNativeSurfaceColorSpace_PassThrough;
+    (void)blas_usage; (void)rt_stage; (void)instance_flags; (void)downlevel;
+    (void)color_space; (void)texture_uses; (void)as_flags; (void)features;
 }

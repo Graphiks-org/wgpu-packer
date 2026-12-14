@@ -1955,6 +1955,68 @@ fn map_async_whole_map_size() {
 // Regression tests
 // ---------------------------------------------------------------------------
 
+/// wgpuAdapterGetFormatCapabilities fills the chained
+/// WGPUFormatCapabilities in place (the format's allowed usages and
+/// feature flags), leaving the chain node intact, and answers an error
+/// for a format it cannot map without touching the node.
+#[test]
+fn format_capabilities_fill_the_chained_node() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        // The header's shape: an embedded chain node, zeroed like the INIT.
+        let mut caps: WGPUFormatCapabilities = zeroed();
+        caps.chain.sType = WGPUSType_FormatCapabilities;
+        let mut dawn = zeroed::<WGPUDawnFormatCapabilities>();
+        dawn.nextInChain = &mut caps.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetFormatCapabilities(
+                adapter,
+                WGPUTextureFormat_RGBA8Unorm,
+                Some(&mut dawn)
+            ),
+            WGPUStatus_Success
+        );
+        assert_ne!(
+            caps.allowedUsages
+                & (WGPUTextureUsage_CopySrc
+                    | WGPUTextureUsage_CopyDst
+                    | WGPUTextureUsage_TextureBinding
+                    | WGPUTextureUsage_RenderAttachment),
+            0,
+            "the standard usages of RGBA8Unorm"
+        );
+        assert!(caps.flags != 0, "filterable at least");
+        // The node itself is untouched.
+        assert_eq!(caps.chain.sType, WGPUSType_FormatCapabilities);
+        assert!(caps.chain.next.is_null());
+
+        // An unmappable format: error status, node left as it was.
+        let mut untouched: WGPUFormatCapabilities = zeroed();
+        untouched.chain.sType = WGPUSType_FormatCapabilities;
+        dawn.nextInChain = &mut untouched.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetFormatCapabilities(
+                adapter,
+                WGPUTextureFormat_Undefined,
+                Some(&mut dawn)
+            ),
+            WGPUStatus_Error
+        );
+        assert_eq!(untouched.allowedUsages, 0);
+        assert_eq!(untouched.flags, 0);
+
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// webgpu.h declares `WGPUStatus wgpu{Adapter,Device}GetLimits(...)` with
 /// Success = 1 / Error = 2. The implementation used to return a WGPUBool:
 /// 0 matched neither enumerator, so every consumer read the call as a
@@ -3214,6 +3276,7 @@ fn parity_surface_smoke() {
         let mut counters = zeroed::<WGPUInternalCounters>();
         wgpu_packer::wgpuDeviceGetInternalCounters(device, &mut counters);
         assert!(counters.Buffers >= 0);
+        assert!(counters.IndirectCommandBufferMemory >= 0);
 
         let mut report = zeroed::<WGPUAllocatorReport>();
         assert_eq!(

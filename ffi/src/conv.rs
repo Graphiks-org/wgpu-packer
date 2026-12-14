@@ -349,6 +349,9 @@ pub fn map_instance_flags(flags: native::WGPUInstanceFlag) -> wgt::InstanceFlags
     if (flags & native::WGPUInstanceFlag_StrictWebGPUCompliance) != 0 {
         result.insert(wgt::InstanceFlags::STRICT_WEBGPU_COMPLIANCE);
     }
+    if (flags & native::WGPUInstanceFlag_DebugPrintf) != 0 {
+        result.insert(wgt::InstanceFlags::DEBUG_PRINTF);
+    }
 
     // Convenience helpers
     if (flags & native::WGPUInstanceFlag_Default) != 0 {
@@ -701,6 +704,8 @@ pub fn write_limits_struct(wgt_limits: wgt::Limits, limits: &mut native::WGPULim
                     wgt_limits.max_buffers_and_acceleration_structures_per_shader_stage;
                 (*native_limits).maxRayDispatchCount = wgt_limits.max_ray_dispatch_count;
                 (*native_limits).maxRayRecursionDepth = wgt_limits.max_ray_recursion_depth;
+                (*native_limits).maxBindingArrayAccelerationStructureElementsPerShaderStage =
+                    wgt_limits.max_binding_array_acceleration_structure_elements_per_shader_stage;
             },
             native::WGPUSType_CompatibilityModeLimits => unsafe {
                 let compat = chain as *mut native::WGPUCompatibilityModeLimits;
@@ -905,6 +910,12 @@ pub fn map_required_limits(
         }
         if limits.maxRayRecursionDepth != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_ray_recursion_depth = limits.maxRayRecursionDepth;
+        }
+        if limits.maxBindingArrayAccelerationStructureElementsPerShaderStage
+            != native::WGPU_LIMIT_U32_UNDEFINED
+        {
+            wgt_limits.max_binding_array_acceleration_structure_elements_per_shader_stage =
+                limits.maxBindingArrayAccelerationStructureElementsPerShaderStage;
         }
     }
     if let Some(compat) = compat {
@@ -1698,6 +1709,21 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
     if features.contains(wgt::Features::EXPERIMENTAL_MESH_SHADER_POINTS) {
         temp.push(native::WGPUNativeFeature_MeshShaderPoints);
     }
+    if features.contains(wgt::Features::UNRESTRICTED_BYTES_PER_ROW) {
+        temp.push(native::WGPUNativeFeature_UnrestrictedBytesPerRow);
+    }
+    if features.contains(wgt::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE) {
+        temp.push(native::WGPUNativeFeature_ComputePipelineSubgroupSize);
+    }
+    if features.contains(wgt::Features::DEBUG_PRINTF) {
+        temp.push(native::WGPUNativeFeature_DebugPrintf);
+    }
+    if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT) {
+        temp.push(native::WGPUNativeFeature_RayTracingPipelinesIndirect);
+    }
+    if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) {
+        temp.push(native::WGPUNativeFeature_RayTracingInvocationReorder);
+    }
     if features.contains(wgt::Features::MULTISAMPLE_ARRAY) {
         temp.push(native::WGPUNativeFeature_MultisampleArray);
     }
@@ -1803,6 +1829,11 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
         native::WGPUNativeFeature_ShaderBarycentrics => Some(Features::SHADER_BARYCENTRICS),
         native::WGPUNativeFeature_SelectiveMultiview => Some(Features::SELECTIVE_MULTIVIEW),
         native::WGPUNativeFeature_MeshShaderPoints => Some(Features::EXPERIMENTAL_MESH_SHADER_POINTS),
+        native::WGPUNativeFeature_UnrestrictedBytesPerRow => Some(Features::UNRESTRICTED_BYTES_PER_ROW),
+        native::WGPUNativeFeature_ComputePipelineSubgroupSize => Some(Features::COMPUTE_PIPELINE_SUBGROUP_SIZE),
+        native::WGPUNativeFeature_DebugPrintf => Some(Features::DEBUG_PRINTF),
+        native::WGPUNativeFeature_RayTracingPipelinesIndirect => Some(Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT),
+        native::WGPUNativeFeature_RayTracingInvocationReorder => Some(Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER),
         native::WGPUNativeFeature_MultisampleArray => Some(Features::MULTISAMPLE_ARRAY),
         native::WGPUNativeFeature_CooperativeMatrix => Some(Features::EXPERIMENTAL_COOPERATIVE_MATRIX),
         native::WGPUNativeFeature_ShaderPerVertex => Some(Features::SHADER_PER_VERTEX),
@@ -2324,6 +2355,10 @@ fn map_surface_color_space(chain: *const native::WGPUChainedStruct) -> wgt::Surf
             native::WGPUNativeSurfaceColorSpace_ExtendedSrgb => {
                 wgt::SurfaceColorSpace::ExtendedSrgb
             }
+            native::WGPUNativeSurfaceColorSpace_ExtendedDisplayP3 => {
+                wgt::SurfaceColorSpace::ExtendedDisplayP3
+            }
+            native::WGPUNativeSurfaceColorSpace_PassThrough => wgt::SurfaceColorSpace::PassThrough,
             _ => wgt::SurfaceColorSpace::Auto,
         };
     }
@@ -2345,10 +2380,11 @@ fn map_surface_color_space(chain: *const native::WGPUChainedStruct) -> wgt::Surf
                     wgt::SurfaceColorSpace::DisplayP3
                 }
                 (native::WGPUPredefinedColorSpace_DisplayP3, native::WGPUToneMappingMode_Extended) => {
-                    // wgpu-types has no "DisplayP3 + extended tone mapping"
-                    // variant; ExtendedSrgb is the closest extended space it
-                    // models, and silently returning sRGB would be worse.
-                    wgt::SurfaceColorSpace::ExtendedSrgb
+                    // wgpu 31 has the extended-range Display-P3 space (Metal
+                    // and the browser backend); where it is missing, the
+                    // surface configuration is rejected there rather than
+                    // presented in another gamut.
+                    wgt::SurfaceColorSpace::ExtendedDisplayP3
                 }
                 (space, mode) => {
                     panic!("unsupported surface color management: {space:?} + {mode:?}")
@@ -2503,6 +2539,15 @@ pub(crate) fn map_buffer_usage_flags(value: u64) -> Option<wgt::BufferUsages> {
             native::WGPUBufferUsage_QueryResolve,
             wgt::BufferUsages::QUERY_RESOLVE,
         ),
+        // wgpu 31 native usages, in the upper 32 bits of the flags.
+        (
+            native::WGPUNativeBufferUsage_BlasInput,
+            wgt::BufferUsages::BLAS_INPUT,
+        ),
+        (
+            native::WGPUNativeBufferUsage_TlasInput,
+            wgt::BufferUsages::TLAS_INPUT,
+        ),
     ];
     let mut out = wgt::BufferUsages::empty();
     let mut remaining = value;
@@ -2523,6 +2568,16 @@ pub(crate) fn map_shader_stage_flags(value: u64) -> Option<wgt::ShaderStages> {
         (native::WGPUShaderStage_Vertex, wgt::ShaderStages::VERTEX),
         (native::WGPUShaderStage_Fragment, wgt::ShaderStages::FRAGMENT),
         (native::WGPUShaderStage_Compute, wgt::ShaderStages::COMPUTE),
+        // wgpu 31 native stages, in the upper 32 bits of the flags.
+        (native::WGPUNativeShaderStage_Task, wgt::ShaderStages::TASK),
+        (native::WGPUNativeShaderStage_Mesh, wgt::ShaderStages::MESH),
+        (
+            native::WGPUNativeShaderStage_RayGeneration,
+            wgt::ShaderStages::RAY_GENERATION,
+        ),
+        (native::WGPUNativeShaderStage_AnyHit, wgt::ShaderStages::ANY_HIT),
+        (native::WGPUNativeShaderStage_ClosestHit, wgt::ShaderStages::CLOSEST_HIT),
+        (native::WGPUNativeShaderStage_Miss, wgt::ShaderStages::MISS),
     ];
     let mut out = wgt::ShaderStages::empty();
     let mut remaining = value;
@@ -2571,6 +2626,17 @@ pub(crate) fn map_native_texture_uses(value: u32) -> Option<wgt::TextureUses> {
         (
             native::WGPUNativeTextureUses_DepthStencilWrite as u32,
             wgt::TextureUses::DEPTH_WRITE.union(wgt::TextureUses::STENCIL_WRITE),
+        ),
+        // wgpu 31 separates the depth and stencil aspects.
+        (native::WGPUNativeTextureUses_DepthRead as u32, wgt::TextureUses::DEPTH_READ),
+        (
+            native::WGPUNativeTextureUses_DepthWrite as u32,
+            wgt::TextureUses::DEPTH_WRITE,
+        ),
+        (native::WGPUNativeTextureUses_StencilRead as u32, wgt::TextureUses::STENCIL_READ),
+        (
+            native::WGPUNativeTextureUses_StencilWrite as u32,
+            wgt::TextureUses::STENCIL_WRITE,
         ),
         (
             native::WGPUNativeTextureUses_StorageReadOnly as u32,
@@ -2731,6 +2797,7 @@ mod tests {
             maxBuffersAndAccelerationStructuresPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
             maxRayDispatchCount: native::WGPU_LIMIT_U32_UNDEFINED,
             maxRayRecursionDepth: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBindingArrayAccelerationStructureElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
         }
     }
 
@@ -2864,8 +2931,7 @@ mod tests {
 
         // The multiview count alone: the mesh limits keep their base values.
         native_limits.maxMultiviewViewCount = 8;
-        let mapped =
-            unsafe { map_required_limits(&limits, base.clone(), Some(&native_limits), None) };
+        let mapped = map_required_limits(&limits, base.clone(), Some(&native_limits), None);
         assert_eq!(mapped.max_multiview_view_count, 8);
         assert_eq!(mapped.max_mesh_multiview_view_count, base.max_mesh_multiview_view_count);
         assert_eq!(mapped.max_mesh_output_vertices, base.max_mesh_output_vertices);
@@ -2876,8 +2942,7 @@ mod tests {
         native_limits.maxMeshOutputVertices = 256;
         native_limits.maxTlasInstanceCount = 4096;
         native_limits.maxRayRecursionDepth = 2;
-        let mapped =
-            unsafe { map_required_limits(&limits, base.clone(), Some(&native_limits), None) };
+        let mapped = map_required_limits(&limits, base.clone(), Some(&native_limits), None);
         assert_eq!(mapped.max_mesh_output_vertices, 256);
         assert_eq!(mapped.max_tlas_instance_count, 4096);
         assert_eq!(mapped.max_ray_recursion_depth, 2);
@@ -2913,7 +2978,8 @@ mod tests {
         all.maxBuffersAndAccelerationStructuresPerShaderStage = 22;
         all.maxRayDispatchCount = 23;
         all.maxRayRecursionDepth = 24;
-        let mapped = unsafe { map_required_limits(&limits, base, Some(&all), None) };
+        all.maxBindingArrayAccelerationStructureElementsPerShaderStage = 25;
+        let mapped = map_required_limits(&limits, base, Some(&all), None);
         let mut out = undefined_native_limits();
         let mut out_limits: native::WGPULimits = unsafe { std::mem::zeroed() };
         out_limits.nextInChain = std::ptr::addr_of_mut!(out.chain);
@@ -2948,6 +3014,7 @@ mod tests {
             maxBuffersAndAccelerationStructuresPerShaderStage => max_buffers_and_acceleration_structures_per_shader_stage,
             maxRayDispatchCount => max_ray_dispatch_count,
             maxRayRecursionDepth => max_ray_recursion_depth,
+            maxBindingArrayAccelerationStructureElementsPerShaderStage => max_binding_array_acceleration_structure_elements_per_shader_stage,
         );
     }
 
@@ -3031,18 +3098,36 @@ mod tests {
         );
     }
 
+    /// The standard buffer usages map; WGPUBufferUsage_TexelBuffer (1 << 10,
+    /// which once aliased BLAS_INPUT) stays rejected; the native usages live
+    /// in the upper 32 bits of the flags. Likewise for the shader stages.
     #[test]
-    fn buffer_usage_flags_accept_standard_and_reject_texel_buffer() {
+    fn native_buffer_usage_and_shader_stage_upper_bits() {
         assert_eq!(
             map_buffer_usage_flags(0x200),
             Some(wgt::BufferUsages::QUERY_RESOLVE)
         );
         assert_eq!(map_buffer_usage_flags(0x400), None);
         assert_eq!(map_buffer_usage_flags(0), Some(wgt::BufferUsages::empty()));
-    }
 
-    #[test]
-    fn shader_stage_flags_accept_standard_only() {
+        assert_eq!(native::WGPUNativeBufferUsage_BlasInput, 1u64 << 32);
+        assert_eq!(native::WGPUNativeBufferUsage_TlasInput, 1u64 << 33);
+        assert_eq!(
+            map_buffer_usage_flags(native::WGPUNativeBufferUsage_BlasInput),
+            Some(wgt::BufferUsages::BLAS_INPUT)
+        );
+        assert_eq!(
+            map_buffer_usage_flags(native::WGPUNativeBufferUsage_TlasInput),
+            Some(wgt::BufferUsages::TLAS_INPUT)
+        );
+        assert_eq!(
+            map_buffer_usage_flags(
+                native::WGPUBufferUsage_Storage | native::WGPUNativeBufferUsage_BlasInput
+            ),
+            Some(wgt::BufferUsages::STORAGE | wgt::BufferUsages::BLAS_INPUT)
+        );
+        assert_eq!(map_buffer_usage_flags(1u64 << 34), None);
+
         assert_eq!(
             map_shader_stage_flags(7),
             Some(
@@ -3052,6 +3137,150 @@ mod tests {
             )
         );
         assert_eq!(map_shader_stage_flags(8), None);
+        for (shift, stage) in [
+            (32, wgt::ShaderStages::TASK),
+            (33, wgt::ShaderStages::MESH),
+            (34, wgt::ShaderStages::RAY_GENERATION),
+            (35, wgt::ShaderStages::ANY_HIT),
+            (36, wgt::ShaderStages::CLOSEST_HIT),
+            (37, wgt::ShaderStages::MISS),
+        ] {
+            assert_eq!(
+                map_shader_stage_flags(1u64 << shift),
+                Some(stage),
+                "native shader stage bit {shift}"
+            );
+        }
+        assert_eq!(
+            map_shader_stage_flags(
+                native::WGPUShaderStage_Vertex | native::WGPUNativeShaderStage_Mesh
+            ),
+            Some(wgt::ShaderStages::VERTEX | wgt::ShaderStages::MESH)
+        );
+        assert_eq!(
+            map_shader_stage_flags(native::WGPUShaderStage_Vertex | (1u64 << 38)),
+            None
+        );
+    }
+
+    /// wgpu 31 native features: five more round-trip through their
+    /// WGPUNativeFeature names.
+    #[test]
+    fn native_features_31_round_trip() {
+        for (name, feature) in [
+            (
+                native::WGPUNativeFeature_UnrestrictedBytesPerRow,
+                wgt::Features::UNRESTRICTED_BYTES_PER_ROW,
+            ),
+            (
+                native::WGPUNativeFeature_ComputePipelineSubgroupSize,
+                wgt::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE,
+            ),
+            (native::WGPUNativeFeature_DebugPrintf, wgt::Features::DEBUG_PRINTF),
+            (
+                native::WGPUNativeFeature_RayTracingPipelinesIndirect,
+                wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT,
+            ),
+            (
+                native::WGPUNativeFeature_RayTracingInvocationReorder,
+                wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER,
+            ),
+        ] {
+            assert_eq!(map_feature(name), Some(feature), "WGPUNativeFeature {name}");
+            assert!(
+                features_to_native(feature).contains(&name),
+                "{feature:?} must be reported"
+            );
+        }
+    }
+
+    /// wgpu 31 instance flag: debug printf statements in shaders.
+    #[test]
+    fn instance_flag_debug_printf_is_mapped() {
+        assert_eq!(native::WGPUInstanceFlag_DebugPrintf, 1 << 8);
+        let flags = map_instance_flags(native::WGPUInstanceFlag_DebugPrintf);
+        assert_eq!(flags, wgt::InstanceFlags::DEBUG_PRINTF);
+    }
+
+    /// wgpu 31 downlevel flags: the two new bits are wgpu-types' own.
+    #[test]
+    fn downlevel_flags_31_bits_match_wgpu_types() {
+        assert_eq!(
+            native::WGPUNativeDownlevelFlags_LinearInterpolation,
+            wgt::DownlevelFlags::LINEAR_INTERPOLATION.bits()
+        );
+        assert_eq!(
+            native::WGPUNativeDownlevelFlags_ArbitraryBindingViewDimensions,
+            wgt::DownlevelFlags::ARBITRARY_BINDING_VIEW_DIMENSIONS.bits()
+        );
+    }
+
+    /// wgpu 31 surface color spaces: extended-range Display-P3 and the
+    /// pass-through space, through the native extras chain. The standard
+    /// chain's "DisplayP3 + Extended" is the former (it used to fall back
+    /// to extended sRGB, the closest space wgpu-types had).
+    #[test]
+    fn surface_color_space_extended_p3_and_pass_through_mapped() {
+        for (c_space, expected) in [
+            (
+                native::WGPUNativeSurfaceColorSpace_ExtendedDisplayP3,
+                wgt::SurfaceColorSpace::ExtendedDisplayP3,
+            ),
+            (
+                native::WGPUNativeSurfaceColorSpace_PassThrough,
+                wgt::SurfaceColorSpace::PassThrough,
+            ),
+        ] {
+            let extras = native::WGPUSurfaceColorManagementExtras {
+                chain: native::WGPUChainedStruct {
+                    next: std::ptr::null_mut(),
+                    sType: native::WGPUSType_SurfaceColorManagementExtras,
+                },
+                colorSpace: c_space,
+                toneMappingMode: native::WGPUToneMappingMode_Standard,
+            };
+            assert_eq!(
+                map_surface_color_space(&extras.chain as *const _),
+                expected,
+                "color space {c_space:?}"
+            );
+        }
+
+        let standard = native::WGPUSurfaceColorManagement {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_SurfaceColorManagement,
+            },
+            colorSpace: native::WGPUPredefinedColorSpace_DisplayP3,
+            toneMappingMode: native::WGPUToneMappingMode_Extended,
+        };
+        assert_eq!(
+            map_surface_color_space(&standard.chain as *const _),
+            wgt::SurfaceColorSpace::ExtendedDisplayP3
+        );
+    }
+
+    /// wgpu 31 separates the depth and stencil texture uses: four bits of
+    /// their own, beside the combined depth-stencil ones.
+    #[test]
+    fn native_texture_uses_separated_depth_stencil_bits() {
+        for (bit, uses) in [
+            (12, wgt::TextureUses::DEPTH_READ),
+            (13, wgt::TextureUses::DEPTH_WRITE),
+            (14, wgt::TextureUses::STENCIL_READ),
+            (15, wgt::TextureUses::STENCIL_WRITE),
+        ] {
+            assert_eq!(
+                map_native_texture_uses(1 << bit),
+                Some(uses),
+                "texture use bit {bit}"
+            );
+        }
+        assert_eq!(
+            map_native_texture_uses(1 << 12 | 1 << 15),
+            Some(wgt::TextureUses::DEPTH_READ | wgt::TextureUses::STENCIL_WRITE)
+        );
+        assert_eq!(map_native_texture_uses(1 << 16), None);
     }
 
     #[test]
@@ -3084,7 +3313,8 @@ mod tests {
             map_native_texture_uses(1 << 5),
             Some(wgt::TextureUses::COLOR_TARGET)
         );
-        assert_eq!(map_native_texture_uses(1 << 12), None);
+        // Bits 12..15 are the wgpu 31 depth/stencil uses; 16 is unknown.
+        assert_eq!(map_native_texture_uses(1 << 16), None);
     }
 
     #[test]
