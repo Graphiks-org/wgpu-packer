@@ -99,6 +99,40 @@ void wgpu_headers_compile_probe(void) {
     (void)reorder;
     (void)wgpuQueueCompactBlas(NULL, NULL);
 
+    /* The ray-tracing pipeline and pass encoder. */
+    WGPURayTracingIntersectionDescriptor intersection;
+    intersection.closestHit = WGPU_COMPUTE_STATE_INIT;
+    intersection.anyHit = NULL;
+    WGPURayTracingPipelineDescriptor rt_desc;
+    rt_desc.nextInChain = NULL;
+    rt_desc.label = WGPU_STRING_VIEW_INIT;
+    rt_desc.layout = NULL;
+    rt_desc.rayGeneration = WGPU_COMPUTE_STATE_INIT;
+    rt_desc.miss = WGPU_COMPUTE_STATE_INIT;
+    rt_desc.intersections = &intersection;
+    rt_desc.intersectionCount = 1;
+    rt_desc.maxRecursionDepth = 1;
+    rt_desc.cache = NULL;
+    WGPURayTracingPassDescriptor rt_pass_desc;
+    rt_pass_desc.nextInChain = NULL;
+    rt_pass_desc.label = WGPU_STRING_VIEW_INIT;
+    (void)wgpuDeviceCreateRayTracingPipeline(NULL, &rt_desc);
+    (void)wgpuRayTracingPipelineGetBindGroupLayout(NULL, 0);
+    (void)wgpuRayTracingPipelineAddRef(NULL);
+    (void)wgpuRayTracingPipelineRelease(NULL);
+    (void)wgpuCommandEncoderBeginRayTracingPass(NULL, &rt_pass_desc);
+    (void)wgpuRayTracingPassEncoderSetPipeline(NULL, NULL);
+    (void)wgpuRayTracingPassEncoderSetBindGroup(NULL, 0, NULL, 0, NULL);
+    (void)wgpuRayTracingPassEncoderSetImmediates(NULL, 0, NULL, 0);
+    (void)wgpuRayTracingPassEncoderTraceRays(NULL, 1, 1, 1);
+    (void)wgpuRayTracingPassEncoderTraceRaysIndirect(NULL, NULL, 0);
+    (void)wgpuRayTracingPassEncoderPushDebugGroup(NULL, WGPU_STRING_VIEW_INIT);
+    (void)wgpuRayTracingPassEncoderPopDebugGroup(NULL);
+    (void)wgpuRayTracingPassEncoderInsertDebugMarker(NULL, WGPU_STRING_VIEW_INIT);
+    (void)wgpuRayTracingPassEncoderEnd(NULL);
+    (void)wgpuRayTracingPassEncoderAddRef(NULL);
+    (void)wgpuRayTracingPassEncoderRelease(NULL);
+
     WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
                                | WGPUNativeBufferUsage_TlasInput;
     WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task

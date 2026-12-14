@@ -3422,6 +3422,172 @@ fn tlas_bind_group_chain_binds_one_or_many() {
     }
 }
 
+/// The ray-tracing pipeline and pass encoder are entry points of their own.
+/// Without the experimental opt-in a pipeline is refused (NULL, one error
+/// reported) and a pass, once created, has its finish report the missing
+/// feature. On an adapter with the RayTracingPipelines feature, a pass with
+/// balanced markers finishes with nothing reported, and a pop without a
+/// push is one validation error at finish: the markers reach wgpu-core.
+/// Null handles are refused without abort.
+#[test]
+fn ray_tracing_pipeline_and_pass_smoke() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+        let shader = make_compute_shader(device);
+        assert!(!shader.is_null(), "{}", errors.describe());
+
+        // No experimental opt-in: the pipeline is refused, and reported.
+        // (WGPUComputeState is not Copy: one value per stage.)
+        let state = || WGPUComputeState {
+            nextInChain: std::ptr::null_mut(),
+            module: shader,
+            entryPoint: sv(b"main"),
+            constantCount: 0,
+            constants: std::ptr::null(),
+        };
+        let intersection = WGPURayTracingIntersectionDescriptor {
+            closestHit: state(),
+            anyHit: std::ptr::null(),
+        };
+        let desc = WGPURayTracingPipelineDescriptor {
+            nextInChain: std::ptr::null(),
+            label: sv(b"rt"),
+            layout: std::ptr::null(),
+            rayGeneration: state(),
+            miss: state(),
+            intersections: &intersection,
+            intersectionCount: 1,
+            maxRecursionDepth: 1,
+            cache: std::ptr::null(),
+        };
+        let (pipeline, panics) =
+            contained_panics(|| wgpu_packer::wgpuDeviceCreateRayTracingPipeline(device, Some(&desc)));
+        assert!(pipeline.is_null(), "refused without the opt-in");
+        assert!(panics.is_empty(), "{panics:?}");
+        assert_eq!(errors.count(), 1, "exactly one error: {}", errors.describe());
+        assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
+
+        // On this feature-less device the pass is still created; its finish
+        // is what reports the missing feature (measured: one error).
+        let pass_desc = zeroed::<WGPURayTracingPassDescriptor>();
+        let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
+        assert!(!encoder.is_null());
+        let pass = wgpu_packer::wgpuCommandEncoderBeginRayTracingPass(encoder, Some(&pass_desc));
+        assert!(!pass.is_null(), "{}", errors.describe());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuRayTracingPassEncoderPushDebugGroup(pass, sv(b"rt-group"));
+            wgpu_packer::wgpuRayTracingPassEncoderInsertDebugMarker(pass, sv(b"rt-marker"));
+            wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass);
+            wgpu_packer::wgpuRayTracingPassEncoderEnd(pass);
+            wgpu_packer::wgpuRayTracingPassEncoderRelease(pass);
+            let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+            assert!(!commands.is_null(), "{}", errors.describe());
+            wgpu_packer::wgpuCommandBufferRelease(commands);
+        });
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        assert_eq!(
+            errors.count(),
+            2,
+            "the pass reports its missing feature at finish: {}",
+            errors.describe()
+        );
+
+        // Null handles: refused packer-side, no abort.
+        for refused in [
+            contained_panics(|| {
+                wgpu_packer::wgpuRayTracingPipelineGetBindGroupLayout(std::ptr::null(), 0)
+                    .is_null()
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuRayTracingPassEncoderSetPipeline(std::ptr::null(), std::ptr::null());
+                true
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuRayTracingPassEncoderTraceRays(std::ptr::null(), 1, 1, 1);
+                true
+            }),
+            contained_panics(|| {
+                wgpu_packer::wgpuCommandEncoderBeginRayTracingPass(std::ptr::null(), None)
+                    .is_null()
+            }),
+        ] {
+            assert!(refused.0);
+            assert_eq!(refused.1.len(), 1, "one contained panic: {:?}", refused.1);
+        }
+
+        wgpu_packer::wgpuShaderModuleRelease(shader);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+
+        // With the feature: a clean pass finishes with nothing reported, and
+        // a pop without a push is one validation error at finish (the
+        // markers reach wgpu-core). Skipped without such an adapter.
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let adapter = adapters.iter().copied().find(|&adapter| {
+            wgpu_packer::wgpuAdapterHasFeature(adapter, WGPUNativeFeature_RayTracingPipelines) == 1
+        });
+        let Some(adapter) = adapter else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let mut experimental = zeroed::<WGPUExperimentalFeaturesExtras>();
+        experimental.chain.sType = WGPUSType_ExperimentalFeaturesExtras;
+        experimental.enabled = 1;
+        let feature = WGPUNativeFeature_RayTracingPipelines;
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.nextInChain = &mut experimental.chain;
+        ddesc.requiredFeatures = &feature;
+        ddesc.requiredFeatureCount = 1;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+
+        let record_pass = |pop_only: bool| {
+            let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
+            let pass_desc = zeroed::<WGPURayTracingPassDescriptor>();
+            let pass = wgpu_packer::wgpuCommandEncoderBeginRayTracingPass(encoder, Some(&pass_desc));
+            if pop_only {
+                wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass);
+            } else {
+                wgpu_packer::wgpuRayTracingPassEncoderPushDebugGroup(pass, sv(b"rt-group"));
+                wgpu_packer::wgpuRayTracingPassEncoderInsertDebugMarker(pass, sv(b"rt-marker"));
+                wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass);
+            }
+            wgpu_packer::wgpuRayTracingPassEncoderEnd(pass);
+            wgpu_packer::wgpuRayTracingPassEncoderRelease(pass);
+            let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+            wgpu_packer::wgpuCommandEncoderRelease(encoder);
+            if !commands.is_null() {
+                wgpu_packer::wgpuCommandBufferRelease(commands);
+            }
+        };
+        without_contained_panics(|| record_pass(false));
+        assert_eq!(errors.count(), 0, "a clean pass: {}", errors.describe());
+        without_contained_panics(|| record_pass(true));
+        assert_eq!(
+            errors.count(),
+            1,
+            "a pop without a push, at finish: {}",
+            errors.describe()
+        );
+        assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// Final review: smoke the phase 2-3 entry points end to end on a real
 /// adapter — coherent answers, no abort, whatever the support level.
 #[test]

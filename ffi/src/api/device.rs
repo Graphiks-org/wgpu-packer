@@ -1674,9 +1674,9 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModulePassthrough(
     )
 }
 
-/// Maps a WGPUComputeState (task/mesh stage of a mesh pipeline) to wgc's
-/// ProgrammableStageDescriptor.
-unsafe fn map_compute_state(
+/// Maps a WGPUComputeState (a stage of a mesh or ray-tracing pipeline) to
+/// wgc's ProgrammableStageDescriptor.
+pub(crate) unsafe fn map_compute_state(
     state: &native::WGPUComputeState,
 ) -> wgc::pipeline::ProgrammableStageDescriptor<'static> {
     wgc::pipeline::ProgrammableStageDescriptor {

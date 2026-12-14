@@ -63,6 +63,8 @@ fn main() {
         ("WGPUExternalTexture", "WGPUExternalTextureImpl"),
         ("WGPUBlas", "WGPUBlasImpl"),
         ("WGPUTlas", "WGPUTlasImpl"),
+        ("WGPURayTracingPipeline", "WGPURayTracingPipelineImpl"),
+        ("WGPURayTracingPassEncoder", "WGPURayTracingPassEncoderImpl"),
         ("WGPUPipelineCache", "WGPUPipelineCacheImpl"),
         ("WGPUQuerySet", "WGPUQuerySetImpl"),
         ("WGPUQueue", "WGPUQueueImpl"),

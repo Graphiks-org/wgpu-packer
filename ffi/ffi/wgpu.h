@@ -2293,6 +2293,77 @@ WGPU_EXPORT WGPURayTracingInvocationReorderMode wgpuAdapterGetRayTracingInvocati
  */
 WGPU_EXPORT WGPU_NULLABLE WGPUBlas wgpuQueueCompactBlas(WGPUQueue queue, WGPUBlas blas) WGPU_FUNCTION_ATTRIBUTE;
 
+/** Opaque ray-tracing pipeline handle. */
+typedef struct WGPURayTracingPipelineImpl *WGPURayTracingPipeline;
+/** Opaque ray-tracing pass encoder handle. */
+typedef struct WGPURayTracingPassEncoderImpl *WGPURayTracingPassEncoder;
+
+/**
+ * The shader groups of an intersection of a ray-tracing pipeline
+ * (triangles): the closest-hit group, and an optional any-hit group.
+ */
+typedef struct WGPURayTracingIntersectionDescriptor {
+    WGPUComputeState closestHit;
+    WGPU_NULLABLE WGPUComputeState const * anyHit;
+} WGPURayTracingIntersectionDescriptor;
+
+/**
+ * A ray-tracing pipeline: one ray-generation group, one miss group and one
+ * intersection group per geometry. Requires the experimental opt-in and the
+ * RayTracingPipelines feature on the device.
+ */
+typedef struct WGPURayTracingPipelineDescriptor {
+    WGPUChainedStruct const * nextInChain;
+    WGPUStringView label;
+    WGPU_NULLABLE WGPUPipelineLayout layout;
+    /** The ray-generation shader group. */
+    WGPUComputeState rayGeneration;
+    /** The miss shader group. */
+    WGPUComputeState miss;
+    WGPURayTracingIntersectionDescriptor const * intersections;
+    size_t intersectionCount;
+    /** The recursion limit: the sum of the ray generation, miss and
+     * closest-hit groups a ray can go through (device limit
+     * maxRayRecursionDepth). */
+    uint32_t maxRecursionDepth;
+    WGPU_NULLABLE WGPUPipelineCache cache;
+} WGPURayTracingPipelineDescriptor;
+
+typedef struct WGPURayTracingPassDescriptor {
+    WGPUChainedStruct const * nextInChain;
+    WGPUStringView label;
+} WGPURayTracingPassDescriptor;
+
+/**
+ * Creates a ray-tracing pipeline. NULL when the creation failed: the cause
+ * goes to the device error handler.
+ */
+WGPU_EXPORT WGPU_NULLABLE WGPURayTracingPipeline wgpuDeviceCreateRayTracingPipeline(WGPUDevice device, WGPURayTracingPipelineDescriptor const * descriptor) WGPU_FUNCTION_ATTRIBUTE;
+/** An out-of-range index is reported to the device error handler. */
+WGPU_EXPORT WGPUBindGroupLayout wgpuRayTracingPipelineGetBindGroupLayout(WGPURayTracingPipeline pipeline, uint32_t groupIndex) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPipelineAddRef(WGPURayTracingPipeline pipeline) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPipelineRelease(WGPURayTracingPipeline pipeline) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * Begins a ray-tracing pass. The pass must be ended with
+ * @ref wgpuRayTracingPassEncoderEnd before the encoder finishes; the
+ * validation errors go to the device error handler.
+ */
+WGPU_EXPORT WGPURayTracingPassEncoder wgpuCommandEncoderBeginRayTracingPass(WGPUCommandEncoder commandEncoder, WGPU_NULLABLE WGPURayTracingPassDescriptor const * descriptor) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderSetPipeline(WGPURayTracingPassEncoder encoder, WGPURayTracingPipeline pipeline) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderSetBindGroup(WGPURayTracingPassEncoder encoder, uint32_t groupIndex, WGPU_NULLABLE WGPUBindGroup group, size_t dynamicOffsetCount, uint32_t const * dynamicOffsets) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderSetImmediates(WGPURayTracingPassEncoder encoder, uint32_t offset, void const * data, size_t size) WGPU_FUNCTION_ATTRIBUTE;
+/** Traces rays over width x height x depth dispatches of the ray-generation group. */
+WGPU_EXPORT void wgpuRayTracingPassEncoderTraceRays(WGPURayTracingPassEncoder encoder, uint32_t width, uint32_t height, uint32_t depth) WGPU_FUNCTION_ATTRIBUTE;
+/** Traces rays with the dispatch dimensions read from an indirect buffer (three uint32 at the offset). */
+WGPU_EXPORT void wgpuRayTracingPassEncoderTraceRaysIndirect(WGPURayTracingPassEncoder encoder, WGPUBuffer indirectBuffer, uint64_t indirectOffset) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderPushDebugGroup(WGPURayTracingPassEncoder encoder, WGPUStringView groupLabel) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderPopDebugGroup(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderInsertDebugMarker(WGPURayTracingPassEncoder encoder, WGPUStringView markerLabel) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderEnd(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderAddRef(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
+WGPU_EXPORT void wgpuRayTracingPassEncoderRelease(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
+
 /** wgpu-types' AccelerationStructureFlags, bit for bit. */
 typedef enum WGPUNativeAsFlags {
     WGPUNativeAsFlags_AllowUpdate = 1 << 0,

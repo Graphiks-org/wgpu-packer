@@ -75,6 +75,30 @@ impl Drop for WGPUComputePassEncoderImpl {
 unsafe impl Send for WGPUComputePassEncoderImpl {}
 unsafe impl Sync for WGPUComputePassEncoderImpl {}
 
+pub struct WGPURayTracingPipelineImpl {
+    pub(crate) inner: Arc<wgc::ray_tracing_pipeline::RayTracingPipeline>,
+    /// The device's error sink: wgpu-core hands the bind group layout
+    /// lookup error back instead of routing it.
+    pub(crate) error_sink: ErrorSink,
+}
+
+/// The ray-tracing pass behind a C handle. The handle owns the boxed pass
+/// until `wgpuRayTracingPassEncoderRelease`; the encoder that began the
+/// pass must outlive it (same contract as a compute pass encoder).
+pub struct WGPURayTracingPassEncoderImpl {
+    pub(crate) encoder: *mut wgc::command::RayTracingPass,
+}
+impl Drop for WGPURayTracingPassEncoderImpl {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            drop(unsafe { Box::from_raw(self.encoder) });
+        }
+    }
+}
+// RayTracingPassEncoder is thread-unsafe
+unsafe impl Send for WGPURayTracingPassEncoderImpl {}
+unsafe impl Sync for WGPURayTracingPassEncoderImpl {}
+
 pub struct WGPUComputePipelineImpl {
     pub(crate) inner: Arc<wgc::pipeline::ComputePipeline>,
 }
