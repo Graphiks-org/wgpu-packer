@@ -1599,6 +1599,399 @@ fn get_version_reports_the_pinned_version() {
     assert_eq!(wgpu_packer::wgpuGetVersion(), 0x1F000100);
 }
 
+/// C callback types of the two device-level handlers, for the tests that
+/// count their deliveries.
+type UncapturedErrorFn = unsafe extern "C" fn(
+    *const WGPUDevice,
+    WGPUErrorType,
+    WGPUStringView,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+);
+type DeviceLostFn = unsafe extern "C" fn(
+    *const WGPUDevice,
+    WGPUDeviceLostReason,
+    WGPUStringView,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+);
+
+/// Requests a device on `adapter` with the given handlers (synchronous,
+/// AllowSpontaneous). The result handle goes through `slot`.
+unsafe fn request_device_with_handlers(
+    adapter: WGPUAdapter,
+    uncaptured: UncapturedErrorFn,
+    lost: Option<DeviceLostFn>,
+    slot: &mut usize,
+) {
+    unsafe extern "C" fn on_device(
+        _status: WGPURequestDeviceStatus,
+        device: WGPUDevice,
+        _message: WGPUStringView,
+        userdata1: *mut core::ffi::c_void,
+        _u2: *mut core::ffi::c_void,
+    ) {
+        *(userdata1 as *mut usize) = device as usize;
+    }
+    *slot = 0;
+    let mut desc = zeroed::<WGPUDeviceDescriptor>();
+    desc.uncapturedErrorCallbackInfo.callback = Some(uncaptured);
+    desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    desc.deviceLostCallbackInfo.callback = lost;
+    let mut cb_info = zeroed::<WGPURequestDeviceCallbackInfo>();
+    cb_info.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb_info.callback = Some(on_device);
+    cb_info.userdata1 = slot as *mut usize as *mut core::ffi::c_void;
+    wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
+}
+
+/// An uncaptured-error callback that re-enters the API from inside its own
+/// delivery (it pushes an error scope on the reporting device) must come
+/// back: the callback is invoked with the packer's sink lock released. A
+/// deadlock shows as the 5 s timeout, not as a hung test.
+#[test]
+fn uncaptured_handler_may_reenter_the_api() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        static UNCAPPED: AtomicUsize = AtomicUsize::new(0);
+        static REENTERED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_uncaptured_error(
+            device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            UNCAPPED.fetch_add(1, Ordering::SeqCst);
+            // Re-entry: this takes the same device sink the delivery just released.
+            wgpu_packer::wgpuDevicePushErrorScope(*device, WGPUErrorFilter_Validation);
+            REENTERED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn on_popped(
+            _status: WGPUPopErrorScopeStatus,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+        }
+
+        let mut slot: usize = 0;
+        request_device_with_handlers(adapter, on_uncaptured_error, None, &mut slot);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        // The error-triggering call runs on another thread so a deadlock at
+        // the re-entry is reported by the timeout below.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let device_bits = device as usize;
+        std::thread::spawn(move || {
+            // MAP_READ cannot combine with MAP_WRITE: an uncaptured validation error.
+            let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+            bdesc.size = 16;
+            bdesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite;
+            let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device_bits as WGPUDevice, Some(&bdesc));
+            // The scope the handler pushed is popped here (its re-entry succeeded).
+            let mut pop_cb = zeroed::<WGPUPopErrorScopeCallbackInfo>();
+            pop_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+            pop_cb.callback = Some(on_popped);
+            wgpu_packer::wgpuDevicePopErrorScope(device_bits as WGPUDevice, pop_cb);
+            wgpu_packer::wgpuBufferRelease(buffer);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the uncaptured callback re-entered the API without deadlocking");
+        assert_eq!(UNCAPPED.load(Ordering::SeqCst), 1, "one uncapped error");
+        assert_eq!(REENTERED.load(Ordering::SeqCst), 1, "the callback ran to its end");
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A mapAsync rejected synchronously reaches the consumer through ONE
+/// channel, the map callback, in every callback mode: nothing goes to the
+/// uncaptured handler, and the deferred modes deliver only on their trigger.
+#[test]
+fn map_async_sync_rejection_single_channel_all_modes() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        static UNCAPPED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_STATUS: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn on_uncaptured_error(
+            _device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            UNCAPPED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn on_map(
+            status: WGPUMapAsyncStatus,
+            _message: WGPUStringView,
+            userdata1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            LAST_STATUS.store(status as usize, Ordering::SeqCst);
+            *(userdata1 as *mut usize) += 1;
+        }
+
+        let mut slot: usize = 0;
+        request_device_with_handlers(adapter, on_uncaptured_error, None, &mut slot);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        for mode in [
+            WGPUCallbackMode_WaitAnyOnly,
+            WGPUCallbackMode_AllowProcessEvents,
+            WGPUCallbackMode_AllowSpontaneous,
+        ] {
+            // No MAP usage: the rejection is synchronous.
+            let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+            bdesc.size = 16;
+            bdesc.usage = WGPUBufferUsage_CopySrc;
+            let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+
+            let mut delivered: usize = 0;
+            let mut map_cb = zeroed::<WGPUBufferMapCallbackInfo>();
+            map_cb.mode = mode;
+            map_cb.callback = Some(on_map);
+            map_cb.userdata1 = &mut delivered as *mut usize as *mut core::ffi::c_void;
+            let future = wgpu_packer::wgpuBufferMapAsync(buffer, WGPUMapMode_Write, 0, 16, map_cb);
+            assert_ne!(future.id, 0, "a real future is returned");
+
+            match mode {
+                WGPUCallbackMode_WaitAnyOnly => {
+                    assert_eq!(delivered, 0, "WaitAnyOnly: held back until the wait");
+                    let mut wait_info = WGPUFutureWaitInfo {
+                        future,
+                        completed: 0,
+                    };
+                    assert_eq!(
+                        wgpu_packer::wgpuInstanceWaitAny(instance, 1, &mut wait_info, 0),
+                        WGPUWaitStatus_Success
+                    );
+                    assert_eq!(wait_info.completed, 1);
+                }
+                WGPUCallbackMode_AllowProcessEvents => {
+                    assert_eq!(delivered, 0, "AllowProcessEvents: held back until the sweep");
+                    wgpu_packer::wgpuInstanceProcessEvents(instance);
+                }
+                _ => {
+                    assert_eq!(delivered, 1, "AllowSpontaneous: delivered before the return");
+                }
+            }
+            assert_eq!(delivered, 1, "exactly one delivery for mode {mode}");
+            assert_eq!(
+                LAST_STATUS.load(Ordering::SeqCst),
+                WGPUMapAsyncStatus_Error as usize
+            );
+            assert_eq!(
+                wgpu_packer::wgpuBufferGetMapState(buffer),
+                WGPUBufferMapState_Unmapped
+            );
+            wgpu_packer::wgpuBufferRelease(buffer);
+        }
+        assert_eq!(
+            UNCAPPED.load(Ordering::SeqCst),
+            0,
+            "no rejection reached the uncaptured handler"
+        );
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A mapped-range pointer read on one thread while another thread unmaps the
+/// buffer: both calls come back. No wgpu-core lock is held across C calls,
+/// so unmap never waits on a reader (a blocked unmap shows as the 5 s timeout).
+/// The reader never dereferences: after the unmap the pointer is dangling.
+#[test]
+fn mapped_range_does_not_block_concurrent_unmap() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        static MAPPED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_mapped(
+            _status: WGPUMapAsyncStatus,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            MAPPED.fetch_add(1, Ordering::SeqCst);
+        }
+        let device = request_first_device(adapter);
+        assert!(!device.is_null(), "device required for the mapped-range oracle");
+
+        let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+        bdesc.size = 64;
+        bdesc.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
+        let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+        let mut map_cb = zeroed::<WGPUBufferMapCallbackInfo>();
+        map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+        map_cb.callback = Some(on_mapped);
+        wgpu_packer::wgpuBufferMapAsync(buffer, WGPUMapMode_Write, 0, 64, map_cb);
+        wgpu_packer::wgpuDevicePoll(device, true, None);
+        assert_eq!(MAPPED.load(Ordering::SeqCst), 1, "the buffer is mapped");
+
+        // Reader thread: keeps asking for the mapped range until stopped.
+        static STOP: AtomicUsize = AtomicUsize::new(0);
+        static READER_STARTED: AtomicUsize = AtomicUsize::new(0);
+        let buffer_bits = buffer as usize;
+        let reader = std::thread::spawn(move || {
+            READER_STARTED.store(1, Ordering::SeqCst);
+            while STOP.load(Ordering::SeqCst) == 0 {
+                let _pointer_only = wgpu_packer::wgpuBufferGetMappedRange(
+                    buffer_bits as WGPUBuffer,
+                    0,
+                    16,
+                );
+                std::hint::spin_loop();
+            }
+        });
+        while READER_STARTED.load(Ordering::SeqCst) == 0 {
+            std::hint::spin_loop();
+        }
+
+        // Unmapper thread: its return is awaited with a timeout.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            wgpu_packer::wgpuBufferUnmap(buffer_bits as WGPUBuffer);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("unmap must not wait on a concurrent mapped-range reader");
+        STOP.store(1, Ordering::SeqCst);
+        reader.join().expect("the reader thread ends");
+
+        assert_eq!(
+            wgpu_packer::wgpuBufferGetMapState(buffer),
+            WGPUBufferMapState_Unmapped
+        );
+        assert!(
+            wgpu_packer::wgpuBufferGetMappedRange(buffer, 0, 16).is_null(),
+            "no mapped range after the unmap"
+        );
+        wgpu_packer::wgpuBufferRelease(buffer);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// After a device loss, the nullable and the callback entry points reject
+/// quietly: Passthrough returns NULL (never a dangling invalid handle),
+/// mapAsync reports Error, the loss callback fires exactly once and nothing
+/// panics.
+#[test]
+fn lost_device_rejects_passthrough_and_map_without_panic() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        static LOST_FIRED: AtomicUsize = AtomicUsize::new(0);
+        static UNCAPPED: AtomicUsize = AtomicUsize::new(0);
+        static MAP_DELIVERED: AtomicUsize = AtomicUsize::new(0);
+        static MAP_STATUS: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn on_lost(
+            device: *const WGPUDevice,
+            _reason: WGPUDeviceLostReason,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            LOST_FIRED.fetch_add(1, Ordering::SeqCst);
+            // webgpu.h ownership: the handle passed to the callback belongs to it.
+            wgpu_packer::wgpuDeviceRelease(*device);
+        }
+        unsafe extern "C" fn on_uncaptured_error(
+            _device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            UNCAPPED.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn on_map(
+            status: WGPUMapAsyncStatus,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            MAP_DELIVERED.fetch_add(1, Ordering::SeqCst);
+            MAP_STATUS.store(status as usize, Ordering::SeqCst);
+        }
+
+        let mut slot: usize = 0;
+        request_device_with_handlers(adapter, on_uncaptured_error, Some(on_lost), &mut slot);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+        bdesc.size = 16;
+        bdesc.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
+        let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+
+        wgpu_packer::wgpuDeviceDestroy(device);
+        wgpu_packer::wgpuDevicePoll(device, false, None);
+        assert_eq!(LOST_FIRED.load(Ordering::SeqCst), 1, "the loss is delivered once");
+
+        // A passthrough module on the lost device: NULL, no panic.
+        let mut pt = zeroed::<WGPUShaderModuleDescriptorPassthrough>();
+        pt.wgsl = sv(b"@compute @workgroup_size(1) fn main() {}");
+        assert!(
+            wgpu_packer::wgpuDeviceCreateShaderModulePassthrough(device, Some(&pt)).is_null(),
+            "passthrough on a lost device returns NULL"
+        );
+
+        // A map on the lost device: the callback reports Error, once.
+        let mut map_cb = zeroed::<WGPUBufferMapCallbackInfo>();
+        map_cb.mode = WGPUCallbackMode_AllowSpontaneous;
+        map_cb.callback = Some(on_map);
+        wgpu_packer::wgpuBufferMapAsync(buffer, WGPUMapMode_Write, 0, 16, map_cb);
+        assert_eq!(MAP_DELIVERED.load(Ordering::SeqCst), 1, "one map callback");
+        assert_eq!(MAP_STATUS.load(Ordering::SeqCst), WGPUMapAsyncStatus_Error as usize);
+
+        assert_eq!(LOST_FIRED.load(Ordering::SeqCst), 1, "still delivered exactly once");
+        assert_eq!(
+            UNCAPPED.load(Ordering::SeqCst),
+            0,
+            "a lost device produces no uncaptured-error storm"
+        );
+
+        wgpu_packer::wgpuBufferRelease(buffer);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// A `WGPUFutureWaitInfo` array is reusable across WaitAny calls: an entry
 /// that did not complete must be reset to 0 — a stale 1 from a previous
 /// call would report a completion that did not happen.
