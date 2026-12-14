@@ -1,11 +1,9 @@
 //! Deliberately unimplemented stubs: every call raises `unimplemented!()`
-//! (abort on the consumer side, GUIDE §6). Reasons, verified in the sources
-//! of wgpu-core/wgpu-types/naga 30:
+//! (abort on the consumer side, GUIDE §6).
 //!
 //! - `wgpuInstanceGetWGSLLanguageFeatures` / `wgpuInstanceHasWGSLLanguageFeature`
-//!   / `wgpuSupportedWGSLLanguageFeaturesFreeMembers`: no wgpu-core 30.0.2 API
-//!   lists the supported WGSL language features (wgpu-types exposes no such
-//!   type; naga publishes no WGSL language-features set either).
+//!   / `wgpuSupportedWGSLLanguageFeaturesFreeMembers`: not wired to naga's
+//!   implemented WGSL language-extension list yet.
 
 use crate::native;
 

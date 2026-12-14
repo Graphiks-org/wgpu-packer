@@ -21,7 +21,7 @@ shasum -a 256 -c SHA256SUMS
 The archive's `manifest.json` carries `wgpu.crates` and `wgpu.headersRevision`:
 the file name only contains the crates version, not the headers version.
 
-A published release is immutable. For a fix, a new release `v30.0.2.1` is
+A published release is immutable. For a fix, a new release `v31.0.1.1` is
 published; the old one remains downloadable.
 
 The publishing workflow never overwrites an existing file: it therefore
@@ -123,8 +123,8 @@ Android: `-llog -landroid` · Windows MSVC: `user32 gdi32 dxgi d3d12 dxguid` · 
 
 ## Parity extensions (chains, flags and entry points)
 
-Everything wgpu-core/wgpu-types 30.0.2 can express, exposed as native
-extensions — never in webgpu.h. Added by the parity work (phases 1-2).
+Native extensions on top of wgpu-core/wgpu-types 31.0.1 — never in
+webgpu.h.
 
 All of them chain through `nextInChain` and live only in `wgpu.h`:
 
@@ -167,17 +167,21 @@ All of them chain through `nextInChain` and live only in `wgpu.h`:
 - `WGPUDeviceExtras.tracePath` is now live (api trace capture): it costs
   ~2.6 MB of trace serialization in the static library.
 
-Documented limitations (no hook in wgpu-core/wgpu-types 30.0.2):
+Documented limitations (not relayed by this packer yet, or no hook in
+wgpu-core/wgpu-types 31.0.1):
 
 - `WGPUTextureComponentSwizzleDescriptor` (standard chain) stays
-  unread: wgpu-types has no component-swizzle field on texture views.
+  unread: not relayed by this packer yet.
 - `WGPURequestAdapterOptions::featureLevel` is read and checked
   (`Force32` logs a warning) but wgpu-types has no feature-level field:
   Core and Compatibility are served by the same adapter query.
-- `WGPUQueueDescriptor.defaultQueue.label` is ignored: wgpu-core offers
-  no hook to label the implicit queue at device creation.
-- Compilation info positions non-parsing (type-check / validation)
-  shader errors at line 0: naga reports those without source spans.
+- `WGPUQueueDescriptor.defaultQueue.label` is ignored: not relayed by
+  this packer yet.
+- `wgpuGenerateReport` zero-fills its output struct and logs once:
+  wgpu-core 31 removed hub/registry reports — use
+  `wgpuDeviceGetInternalCounters` and `wgpuDeviceGetAllocatorReport`.
+- Compilation info is read directly from `wgpu-core` (`ShaderModule::compilation_info`):
+  messages without a source span report position 0.
 
 - `wgpuDeviceCreateMeshPipeline` (WGPUMeshPipelineDescriptor: task +
   mesh + fragment stages, multiview, cache) and the four
@@ -206,11 +210,9 @@ Documented limitations (no hook in wgpu-core/wgpu-types 30.0.2):
   sub-allocation block size range).
 - `WGPURequestAdapterOptionsExtras.applyLimitBuckets`: fingerprinting
   mitigation through wgt's limit bucketing.
-- Metal interop covers device, queue and texture (the raw accessors
-  wgpu-hal 30 exposes publicly). Buffer, texture-view and surface raw
-  handles are upstream-blocked: wgpu-hal's metal Buffer/TextureView/
-  Surface have no public accessor (as_raw is private) — they will be
-  exposed the day upstream adds them.
+- Metal interop covers device, queue and texture. Buffer raw handle
+  access (`MTLBuffer`) is not relayed by this packer yet; texture-view
+  and surface raw handles have no public accessor in wgpu-hal 31.
 - Pipeline caches: `wgpuDeviceCreatePipelineCache` (seed data +
   fallback), `wgpuPipelineCacheGetData` (two-call), `wgpuPipelineCacheAddRef`
   / `wgpuPipelineCacheRelease`.
@@ -223,13 +225,13 @@ Documented limitations (no hook in wgpu-core/wgpu-types 30.0.2):
   `wgpuCommandEncoderMarkAccelerationStructuresBuilt`,
   `wgpuBlasPrepareCompactAsync` (C callback + userdata) and
   `wgpuBlasReadyForCompaction`. Ray QUERY happens in shaders (RayQuery);
-  wgpu 30 has no dispatch_rays. The 7 RT limits are WGPUNativeLimits
-  fields.
+  ray tracing pipelines are not relayed by this packer yet. The 7 RT limits
+  are WGPUNativeLimits fields.
 
 ## 6. Unimplemented functions (call = contained error)
 
 These symbols are exported but raise `unimplemented!()` when called in
-v30.0.2.0 — do not call them from Kotlin. The panic is contained at the
+v31.0.1.0 — do not call them from Kotlin. The panic is contained at the
 ABI boundary (§5): the call logs an error and returns the type's error
 value (`NULL`, `WGPUStatus_Error`, 0), never an abort. 3 stubs; the
 reasons are detailed in `ffi/src/unimplemented.rs`:
@@ -239,14 +241,14 @@ wgpuSupportedWGSLLanguageFeaturesFreeMembers.
 
 Note:
 
-- The `*SetLabel` functions are accepted and ignored: wgpu-core 30 exposes
+- The `*SetLabel` functions are accepted and ignored: wgpu-core 31 exposes
   no post-creation label change (see `ffi/src/api/labels.rs`). Error message
   labels remain those from creation.
 - Async pipeline creation is synchronous internally (§5); validation errors
   only go through the callback.
 - The texture binding view dimension is resolved on the packer side
-  (explicit chained value or derivation rule) — wgpu-core 30 does not
-  expose it (gfx-rs/wgpu#7428).
+  (explicit chained value or derivation rule) — the wgpu 31 field is not
+  relayed by this packer yet.
 
 Any other function declared in webgpu.h/wgpu.h is implemented — including
 procedure resolution by name, buffer mapping state, instance features,
@@ -254,6 +256,6 @@ device-side adapter info and instance futures/waits (§5).
 
 ## 7. Versioning
 
-`<wgpu-major>.<minor>.<patch>.<packer>` — e.g. `30.0.2.0` = wgpu 30.0.2,
+`<wgpu-major>.<minor>.<patch>.<packer>` — e.g. `31.0.1.0` = wgpu 31.0.1,
 packer revision 0. Enums/flags are reserved for ray tracing, video and
-advanced queries (non-breaking additions, spec §5).
+advanced queries (non-breaking additions).
