@@ -197,7 +197,8 @@ map_enum!(
     Sint32x2: Sint32x2,
     Sint32x3: Sint32x3,
     Sint32x4: Sint32x4,
-    Unorm10_10_10_2: Unorm10_10_10_2
+    Unorm10_10_10_2: Unorm10_10_10_2,
+    Snorm10_10_10_2: Snorm10_10_10_2
 );
 
 #[cfg(feature = "glsl")]
@@ -1361,15 +1362,9 @@ pub fn map_features(features: &[native::WGPUFeatureName]) -> wgt::Features {
 pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureName> {
     let mut temp = Vec::new();
 
-    // webgpu.h 30: an adapter compliant with the Core level always exposes
-    // `CoreFeaturesAndLimits` (WGPUFeatureName_CoreFeaturesAndLimits). This
-    // packer only exposes Core adapters — the Compatibility adapter
-    // request is ignored on the wgc side (no compat mode compiled), so
-    // every adapter and every device lists this feature. The reverse direction
-    // (map_features) accepts it as a no-op: wgt has no associated bit, the
-    // feature is always active.
-    temp.push(native::WGPUFeatureName_CoreFeaturesAndLimits);
-
+    if features.contains(wgt::Features::CORE_FEATURES_AND_LIMITS) {
+        temp.push(native::WGPUFeatureName_CoreFeaturesAndLimits);
+    }
     if features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
         temp.push(native::WGPUFeatureName_DepthClipControl);
     }
@@ -1420,6 +1415,9 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
     }
     if features.contains(wgt::Features::PRIMITIVE_INDEX) {
         temp.push(native::WGPUFeatureName_PrimitiveIndex);
+    }
+    if features.contains(wgt::Features::TEXTURE_COMPONENT_SWIZZLE) {
+        temp.push(native::WGPUFeatureName_TextureComponentSwizzle);
     }
 
     // wgpu-rs only features
@@ -1609,6 +1607,7 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
     use wgt::Features;
 
     match feature {
+        native::WGPUFeatureName_CoreFeaturesAndLimits => Some(Features::CORE_FEATURES_AND_LIMITS),
         native::WGPUFeatureName_DepthClipControl => Some(Features::DEPTH_CLIP_CONTROL),
         native::WGPUFeatureName_Depth32FloatStencil8 => Some(Features::DEPTH32FLOAT_STENCIL8),
         native::WGPUFeatureName_TextureCompressionBC => Some(Features::TEXTURE_COMPRESSION_BC),
@@ -1626,6 +1625,7 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
         native::WGPUFeatureName_ClipDistances => Some(Features::CLIP_DISTANCES),
         native::WGPUFeatureName_DualSourceBlending => Some(Features::DUAL_SOURCE_BLENDING),
         native::WGPUFeatureName_PrimitiveIndex => Some(Features::PRIMITIVE_INDEX),
+        native::WGPUFeatureName_TextureComponentSwizzle => Some(Features::TEXTURE_COMPONENT_SWIZZLE),
 
         // wgpu-rs only features
         native::WGPUNativeFeature_Immediates => Some(Features::IMMEDIATES),
@@ -2779,5 +2779,41 @@ mod tests {
         ] {
             assert_eq!(map_feature(f as native::WGPUFeatureName), None);
         }
+    }
+
+    #[test]
+    fn core_features_and_limits_is_mapped_faithfully() {
+        assert!(
+            !features_to_native(wgt::Features::empty())
+                .contains(&native::WGPUFeatureName_CoreFeaturesAndLimits)
+        );
+        assert!(
+            features_to_native(wgt::Features::CORE_FEATURES_AND_LIMITS)
+                .contains(&native::WGPUFeatureName_CoreFeaturesAndLimits)
+        );
+        assert_eq!(
+            map_feature(native::WGPUFeatureName_CoreFeaturesAndLimits),
+            Some(wgt::Features::CORE_FEATURES_AND_LIMITS)
+        );
+    }
+
+    #[test]
+    fn texture_component_swizzle_feature_round_trips() {
+        assert_eq!(
+            map_feature(native::WGPUFeatureName_TextureComponentSwizzle),
+            Some(wgt::Features::TEXTURE_COMPONENT_SWIZZLE)
+        );
+        assert!(
+            features_to_native(wgt::Features::TEXTURE_COMPONENT_SWIZZLE)
+                .contains(&native::WGPUFeatureName_TextureComponentSwizzle)
+        );
+    }
+
+    #[test]
+    fn vertex_format_snorm10_10_10_2_is_mapped() {
+        assert_eq!(
+            map_vertex_format(native::WGPUVertexFormat_Snorm10_10_10_2),
+            Ok(wgt::VertexFormat::Snorm10_10_10_2)
+        );
     }
 }
