@@ -59,6 +59,10 @@ typedef enum WGPUNativeSType
     WGPUSType_MemoryHintsExtras = 0x00030016,
     /** Identifies the @ref WGPUSurfaceCapabilitiesColorSpaces OUT-chain. */
     WGPUSType_SurfaceCapabilitiesColorSpaces = 0x00030017,
+    /** Identifies @ref WGPUVulkanBackendOptionsExtras. */
+    WGPUSType_VulkanBackendOptionsExtras = 0x00030018,
+    /** Identifies @ref WGPUDx12BackendOptionsExtras. */
+    WGPUSType_Dx12BackendOptionsExtras = 0x00030019,
     WGPUNativeSType_Force32 = 0x7FFFFFFF
 } WGPUNativeSType;
 
@@ -1234,6 +1238,58 @@ typedef struct WGPUInstanceExtras
      */
     WGPUNativeDisplayHandle displayHandle;
 } WGPUInstanceExtras;
+
+/**
+ * Chained in @ref WGPUInstanceDescriptor: the Vulkan backend options
+ * (wgpu-types' VulkanBackendOptions). Read whether or not a
+ * @ref WGPUInstanceExtras is chained.
+ */
+typedef enum WGPUVulkanSwapchainKind {
+    /** A native Vulkan swapchain (VK_KHR_swapchain). */
+    WGPUVulkanSwapchainKind_Native = 0,
+    /** A DXGI swapchain presenting directly to a HWND (Windows). */
+    WGPUVulkanSwapchainKind_DxgiFromHwnd = 1,
+    /** A DXGI swapchain presenting to a DirectComposition visual (Windows). */
+    WGPUVulkanSwapchainKind_DxgiFromVisual = 2,
+    WGPUVulkanSwapchainKind_Force32 = 0x7FFFFFFF
+} WGPUVulkanSwapchainKind;
+
+/** What wgpu does when the D3D12 Agility SDK fails to load. */
+typedef enum WGPUDx12AgilitySdkLoadFailure {
+    /** Fall back to the system-installed D3D12 runtime. */
+    WGPUDx12AgilitySdkLoadFailure_Fallback = 0,
+    /** Fail the device creation. */
+    WGPUDx12AgilitySdkLoadFailure_Error = 1,
+    WGPUDx12AgilitySdkLoadFailure_Force32 = 0x7FFFFFFF
+} WGPUDx12AgilitySdkLoadFailure;
+
+/**
+ * The D3D12 Agility SDK to load: for the DX12 backend, and for the interop
+ * D3D12 device backing a DXGI Vulkan swapchain.
+ */
+typedef struct WGPUDx12AgilitySdk {
+    /** The SDK version number (614 for 1.614.0): it must match the
+     * D3D12Core.dll exactly. */
+    uint32_t sdkVersion;
+    /** The directory containing D3D12Core.dll. */
+    WGPUStringView sdkPath;
+    WGPUDx12AgilitySdkLoadFailure onLoadFailure;
+} WGPUDx12AgilitySdk;
+
+typedef struct WGPUVulkanBackendOptionsExtras {
+    WGPUChainedStruct chain;
+    /** Which swapchain to use on Windows. */
+    WGPUVulkanSwapchainKind swapchainKind;
+    /** The Agility SDK of the interop D3D12 device of a DXGI swapchain
+     * kind (NULL = none; ignored for a native swapchain). */
+    WGPU_NULLABLE WGPUDx12AgilitySdk const * agilitySdk;
+} WGPUVulkanBackendOptionsExtras;
+
+typedef struct WGPUDx12BackendOptionsExtras {
+    WGPUChainedStruct chain;
+    /** The Agility SDK to load for the DX12 backend (NULL = none). */
+    WGPU_NULLABLE WGPUDx12AgilitySdk const * agilitySdk;
+} WGPUDx12BackendOptionsExtras;
 
 typedef struct WGPUDeviceExtras
 {

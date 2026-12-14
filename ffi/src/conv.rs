@@ -400,10 +400,42 @@ fn map_dxc_max_shader_model(value: native::WGPUDxcMaxShaderModel) -> wgt::ForceS
     unsafe { wgt::ForceShaderModelToken::with_shader_model(model) }
 }
 
+/// webgpu.h WGPUVulkanSwapchainKind (wgpu-types' VulkanSwapchainKind). An
+/// unknown value keeps the native swapchain.
+fn map_vulkan_swapchain_kind(value: native::WGPUVulkanSwapchainKind) -> wgt::VulkanSwapchainKind {
+    match value {
+        native::WGPUVulkanSwapchainKind_DxgiFromHwnd => wgt::VulkanSwapchainKind::DxgiFromHwnd,
+        native::WGPUVulkanSwapchainKind_DxgiFromVisual => wgt::VulkanSwapchainKind::DxgiFromVisual,
+        _ => wgt::VulkanSwapchainKind::default(),
+    }
+}
+
+/// A chained WGPUDx12AgilitySdk (wgpu-types' Dx12AgilitySDK); NULL is none.
+/// An unknown load-failure behaviour keeps the fallback.
+unsafe fn map_dx12_agility_sdk(
+    sdk: *const native::WGPUDx12AgilitySdk,
+) -> Option<wgt::Dx12AgilitySDK> {
+    unsafe { sdk.as_ref() }.map(|sdk| wgt::Dx12AgilitySDK {
+        sdk_version: sdk.sdkVersion,
+        sdk_path: unsafe { string_view_into_str(sdk.sdkPath) }
+            .unwrap_or_default()
+            .to_string(),
+        on_load_failure: match sdk.onLoadFailure {
+            native::WGPUDx12AgilitySdkLoadFailure_Error => wgt::Dx12AgilitySDKLoadFailure::Error,
+            _ => wgt::Dx12AgilitySDKLoadFailure::default(),
+        },
+    })
+}
+
+/// Maps a `WGPUInstanceDescriptor` and its chains. The Vulkan and DX12
+/// backend option chains are read whether or not a `WGPUInstanceExtras` is
+/// chained.
 #[inline]
 pub unsafe fn map_instance_descriptor(
     _base: &native::WGPUInstanceDescriptor,
     extras: Option<&native::WGPUInstanceExtras>,
+    vulkan_options: Option<&native::WGPUVulkanBackendOptionsExtras>,
+    dx12_options: Option<&native::WGPUDx12BackendOptionsExtras>,
 ) -> wgt::InstanceDescriptor {
     // The WithEnv flag applies to the WHOLE descriptor (backends, power
     // preference, DX12 options...) through wgt's with_env, not just to the
@@ -412,7 +444,7 @@ pub unsafe fn map_instance_descriptor(
         .map(|extras| (extras.flags & native::WGPUInstanceFlag_WithEnv) != 0)
         .unwrap_or(false);
 
-    if let Some(extras) = extras {
+    let mut descriptor = if let Some(extras) = extras {
         let dx12_shader_compiler = match extras.dx12ShaderCompiler {
             native::WGPUDx12Compiler_Fxc => wgt::Dx12Compiler::Fxc,
             native::WGPUDx12Compiler_Dxc => match string_view_into_str(extras.dxcPath) {
@@ -459,13 +491,25 @@ pub unsafe fn map_instance_descriptor(
             },
             display,
         };
-        if apply_env {
-            descriptor.with_env()
-        } else {
-            descriptor
-        }
+        descriptor
     } else {
         wgt::InstanceDescriptor::new_without_display_handle()
+    };
+
+    if let Some(vulkan) = vulkan_options {
+        descriptor.backend_options.vulkan = wgt::VulkanBackendOptions {
+            swapchain_kind: map_vulkan_swapchain_kind(vulkan.swapchainKind),
+            agility_sdk: unsafe { map_dx12_agility_sdk(vulkan.agilitySdk) },
+        };
+    }
+    if let Some(dx12) = dx12_options {
+        descriptor.backend_options.dx12.agility_sdk = unsafe { map_dx12_agility_sdk(dx12.agilitySdk) };
+    }
+
+    if apply_env {
+        descriptor.with_env()
+    } else {
+        descriptor
     }
 }
 
@@ -3053,9 +3097,116 @@ mod tests {
         extras.budgetForDeviceCreation = &creation;
         extras.budgetForDeviceLoss = &loss;
         let base: native::WGPUInstanceDescriptor = unsafe { std::mem::zeroed() };
-        let mapped = unsafe { map_instance_descriptor(&base, Some(&extras)) };
+        let mapped = unsafe { map_instance_descriptor(&base, Some(&extras), None, None) };
         assert_eq!(mapped.memory_budget_thresholds.for_resource_creation, Some(5));
         assert_eq!(mapped.memory_budget_thresholds.for_device_loss, Some(90));
+    }
+
+    /// The Vulkan and DX12 backend option chains are read on their own,
+    /// whether or not a WGPUInstanceExtras is chained: each Agility SDK
+    /// configuration reaches its own backend.
+    #[test]
+    fn instance_backend_options_chains_work_with_or_without_extras() {
+        let vulkan_sdk_path = b"./d3d12";
+        let dx12_sdk_path = b"./dx12";
+        let vulkan_sdk = native::WGPUDx12AgilitySdk {
+            sdkVersion: 614,
+            sdkPath: native::WGPUStringView {
+                data: vulkan_sdk_path.as_ptr() as *const std::ffi::c_char,
+                length: vulkan_sdk_path.len(),
+            },
+            onLoadFailure: native::WGPUDx12AgilitySdkLoadFailure_Error,
+        };
+        let dx12_sdk = native::WGPUDx12AgilitySdk {
+            sdkVersion: 615,
+            sdkPath: native::WGPUStringView {
+                data: dx12_sdk_path.as_ptr() as *const std::ffi::c_char,
+                length: dx12_sdk_path.len(),
+            },
+            onLoadFailure: native::WGPUDx12AgilitySdkLoadFailure_Fallback,
+        };
+        let mut vulkan = native::WGPUVulkanBackendOptionsExtras {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_VulkanBackendOptionsExtras,
+            },
+            swapchainKind: native::WGPUVulkanSwapchainKind_DxgiFromHwnd,
+            agilitySdk: &vulkan_sdk,
+        };
+        let mut dx12 = native::WGPUDx12BackendOptionsExtras {
+            chain: native::WGPUChainedStruct {
+                next: &mut vulkan.chain,
+                sType: native::WGPUSType_Dx12BackendOptionsExtras,
+            },
+            agilitySdk: &dx12_sdk,
+        };
+        let mut descriptor: native::WGPUInstanceDescriptor = unsafe { std::mem::zeroed() };
+
+        // Case 1: no WGPUInstanceExtras, the DX12 node ahead of the Vulkan one.
+        descriptor.nextInChain = &mut dx12.chain;
+        let desc = unsafe {
+            follow_chain!(
+                map_instance_descriptor(
+                    (&descriptor),
+                    WGPUSType_InstanceExtras => native::WGPUInstanceExtras,
+                    WGPUSType_VulkanBackendOptionsExtras => native::WGPUVulkanBackendOptionsExtras,
+                    WGPUSType_Dx12BackendOptionsExtras => native::WGPUDx12BackendOptionsExtras
+                )
+            )
+        };
+        assert_eq!(
+            desc.backend_options.vulkan.swapchain_kind,
+            wgt::VulkanSwapchainKind::DxgiFromHwnd
+        );
+        assert_eq!(
+            desc.backend_options.vulkan.agility_sdk,
+            Some(wgt::Dx12AgilitySDK {
+                sdk_version: 614,
+                sdk_path: "./d3d12".to_string(),
+                on_load_failure: wgt::Dx12AgilitySDKLoadFailure::Error,
+            })
+        );
+        assert_eq!(
+            desc.backend_options.dx12.agility_sdk,
+            Some(wgt::Dx12AgilitySDK {
+                sdk_version: 615,
+                sdk_path: "./dx12".to_string(),
+                on_load_failure: wgt::Dx12AgilitySDKLoadFailure::Fallback,
+            })
+        );
+
+        // Case 2: a WGPUInstanceExtras ahead, a Vulkan node without SDK.
+        let mut vulkan_bare = native::WGPUVulkanBackendOptionsExtras {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_VulkanBackendOptionsExtras,
+            },
+            swapchainKind: native::WGPUVulkanSwapchainKind_DxgiFromVisual,
+            agilitySdk: std::ptr::null(),
+        };
+        let mut extras: native::WGPUInstanceExtras = unsafe { std::mem::zeroed() };
+        extras.chain = native::WGPUChainedStruct {
+            next: std::ptr::addr_of_mut!(vulkan_bare.chain),
+            sType: native::WGPUSType_InstanceExtras,
+        };
+        let mut descriptor: native::WGPUInstanceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.nextInChain = &mut extras.chain;
+        let desc = unsafe {
+            follow_chain!(
+                map_instance_descriptor(
+                    (&descriptor),
+                    WGPUSType_InstanceExtras => native::WGPUInstanceExtras,
+                    WGPUSType_VulkanBackendOptionsExtras => native::WGPUVulkanBackendOptionsExtras,
+                    WGPUSType_Dx12BackendOptionsExtras => native::WGPUDx12BackendOptionsExtras
+                )
+            )
+        };
+        assert_eq!(
+            desc.backend_options.vulkan.swapchain_kind,
+            wgt::VulkanSwapchainKind::DxgiFromVisual
+        );
+        assert!(desc.backend_options.vulkan.agility_sdk.is_none());
+        assert!(desc.backend_options.dx12.agility_sdk.is_none());
     }
 
     #[test]

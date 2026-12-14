@@ -51,7 +51,9 @@ pub unsafe extern "C" fn wgpuCreateInstance(
         let instance_desc = match descriptor {
             Some(descriptor) => follow_chain!(map_instance_descriptor(
                 (descriptor),
-                WGPUSType_InstanceExtras => native::WGPUInstanceExtras
+                WGPUSType_InstanceExtras => native::WGPUInstanceExtras,
+                WGPUSType_VulkanBackendOptionsExtras => native::WGPUVulkanBackendOptionsExtras,
+                WGPUSType_Dx12BackendOptionsExtras => native::WGPUDx12BackendOptionsExtras
             )),
             None => wgt::InstanceDescriptor::new_without_display_handle(),
         };

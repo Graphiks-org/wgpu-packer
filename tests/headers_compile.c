@@ -67,6 +67,21 @@ void wgpu_headers_compile_probe(void) {
     (void)wgpuSurfaceCapabilitiesColorSpacesFreeMembers(color_spaces);
     (void)surface_caps;
 
+    /* The backend option chains of the instance descriptor. */
+    WGPUDx12AgilitySdk agility_sdk = {614, {0, 0}, WGPUDx12AgilitySdkLoadFailure_Error};
+    WGPUVulkanBackendOptionsExtras vulkan_options;
+    vulkan_options.chain.next = NULL;
+    vulkan_options.chain.sType = (WGPUSType)WGPUSType_VulkanBackendOptionsExtras;
+    vulkan_options.swapchainKind = WGPUVulkanSwapchainKind_DxgiFromHwnd;
+    vulkan_options.agilitySdk = &agility_sdk;
+    WGPUDx12BackendOptionsExtras dx12_options;
+    dx12_options.chain.next = &vulkan_options.chain;
+    dx12_options.chain.sType = (WGPUSType)WGPUSType_Dx12BackendOptionsExtras;
+    dx12_options.agilitySdk = NULL;
+    WGPUInstanceDescriptor instance_desc;
+    instance_desc.nextInChain = &dx12_options.chain;
+    (void)instance_desc;
+
     WGPUBufferUsage blas_usage = WGPUNativeBufferUsage_BlasInput
                                | WGPUNativeBufferUsage_TlasInput;
     WGPUShaderStage rt_stage = WGPUNativeShaderStage_Task
