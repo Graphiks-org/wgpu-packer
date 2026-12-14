@@ -1031,14 +1031,16 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
                     conv::map_texture_format(*v).expect("invalid view format for texture descriptor")
                 })
                 .collect(),
-            // The chained WGPUTextureBindingViewDimension is resolved packer-side
-            // (conv::resolve_...); the wgpu field is not relayed yet.
-            texture_binding_view_dimension: None,
+            // webgpu.h: the binding view dimension arrives chained
+            // (WGPUSType_TextureBindingViewDimension); wgpu-core validates
+            // it (layer count per dimension) and derives it when absent.
+            texture_binding_view_dimension: chained_texture_binding_view_dimension(descriptor)
+                .and_then(conv::map_texture_view_dimension),
         };
 
-        // webgpu.h: the binding view dimension arrives chained
-        // (WGPUSType_TextureBindingViewDimension) — resolved packer-side
-        // (conv::resolve_...).
+        // Packer-side twin of the same resolution: reported when wgpu-core
+        // resolves none for the texture (adapters with arbitrary binding
+        // view dimensions).
         let texture_binding_view_dimension = conv::resolve_texture_binding_view_dimension(
             descriptor.dimension,
             descriptor.sampleCount,

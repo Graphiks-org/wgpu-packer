@@ -44,9 +44,18 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
                         _ => Some(descriptor.arrayLayerCount),
                     },
                 },
-                // The chained WGPUTextureComponentSwizzleDescriptor is not
-                // relayed yet: identity swizzle.
-                swizzle: wgt::TextureComponentSwizzle::default(),
+                // The chained WGPUTextureComponentSwizzleDescriptor is
+                // relayed as is; absent or Undefined components mean the
+                // identity swizzle. wgpu-core validates the feature itself.
+                swizzle: match unsafe {
+                    crate::utils::chain_entry::<native::WGPUTextureComponentSwizzleDescriptor>(
+                        descriptor.nextInChain,
+                        native::WGPUSType_TextureComponentSwizzleDescriptor,
+                    )
+                } {
+                    Some(chained) => conv::map_texture_component_swizzle(&chained.swizzle),
+                    None => wgt::TextureComponentSwizzle::default(),
+                },
             },
             None => wgc::resource::TextureViewDescriptor::default(),
         };
@@ -167,10 +176,16 @@ pub unsafe extern "C" fn wgpuTextureGetTextureBindingViewDimension(
         0,
         || {
 
-        // Resolved at creation packer-side (explicit chained value or derivation
-        // rule): the wgpu field is not relayed yet.
+        // The chained webgpu.h WGPUTextureBindingViewDimension is relayed to
+        // wgpu-core, which resolves and validates it at creation. Adapters
+        // with arbitrary binding view dimensions report none: the value
+        // resolved packer-side at creation stands in for them.
         let texture = texture.as_ref().expect("invalid texture");
-        texture.data.texture_binding_view_dimension
+        texture
+            .inner
+            .texture_binding_view_dimension()
+            .map(conv::to_native_texture_view_dimension)
+            .unwrap_or(texture.data.texture_binding_view_dimension)
         },
     )
 }

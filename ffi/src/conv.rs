@@ -1042,6 +1042,55 @@ pub fn map_texture_view_dimension(
 }
 
 #[inline]
+pub fn to_native_texture_view_dimension(
+    value: wgt::TextureViewDimension,
+) -> native::WGPUTextureViewDimension {
+    match value {
+        wgt::TextureViewDimension::D1 => native::WGPUTextureViewDimension_1D,
+        wgt::TextureViewDimension::D2 => native::WGPUTextureViewDimension_2D,
+        wgt::TextureViewDimension::D2Array => native::WGPUTextureViewDimension_2DArray,
+        wgt::TextureViewDimension::Cube => native::WGPUTextureViewDimension_Cube,
+        wgt::TextureViewDimension::CubeArray => native::WGPUTextureViewDimension_CubeArray,
+        wgt::TextureViewDimension::D3 => native::WGPUTextureViewDimension_3D,
+    }
+}
+
+/// Maps one component of a webgpu.h `WGPUTextureComponentSwizzle`.
+/// `Undefined` means no value was passed: the channel keeps its own
+/// component (`r` takes R, `g` takes G, ...), so the header's
+/// zero-initialized struct is the identity swizzle.
+fn map_component_swizzle(
+    value: native::WGPUComponentSwizzle,
+    channel: wgt::ComponentSwizzle,
+) -> wgt::ComponentSwizzle {
+    match value {
+        native::WGPUComponentSwizzle_Undefined => channel,
+        native::WGPUComponentSwizzle_Zero => wgt::ComponentSwizzle::Zero,
+        native::WGPUComponentSwizzle_One => wgt::ComponentSwizzle::One,
+        native::WGPUComponentSwizzle_R => wgt::ComponentSwizzle::R,
+        native::WGPUComponentSwizzle_G => wgt::ComponentSwizzle::G,
+        native::WGPUComponentSwizzle_B => wgt::ComponentSwizzle::B,
+        native::WGPUComponentSwizzle_A => wgt::ComponentSwizzle::A,
+        _ => panic!("Unknown component swizzle"),
+    }
+}
+
+/// Maps the swizzle carried by the chained
+/// `WGPUTextureComponentSwizzleDescriptor`. A non-identity result needs the
+/// `TextureComponentSwizzle` feature: wgpu-core validates that itself.
+#[inline]
+pub fn map_texture_component_swizzle(
+    swizzle: &native::WGPUTextureComponentSwizzle,
+) -> wgt::TextureComponentSwizzle {
+    wgt::TextureComponentSwizzle {
+        r: map_component_swizzle(swizzle.r, wgt::ComponentSwizzle::R),
+        g: map_component_swizzle(swizzle.g, wgt::ComponentSwizzle::G),
+        b: map_component_swizzle(swizzle.b, wgt::ComponentSwizzle::B),
+        a: map_component_swizzle(swizzle.a, wgt::ComponentSwizzle::A),
+    }
+}
+
+#[inline]
 pub fn map_texture_dimension(value: native::WGPUTextureDimension) -> Option<wgt::TextureDimension> {
     // This doesn't use map_enum_with_undefined! because the enum name after the _
     // isn't a valid ident on its own for the macro.
@@ -1306,10 +1355,13 @@ pub fn map_stencil_face_state(
 }
 
 /// Resolves the binding view dimension of a texture (webgpu.h
-/// WGPUTextureBindingViewDimension): explicit value if chained and defined,
-/// otherwise derived from the dimension type (1D / 3D / multisample -> 2D;
-/// 2D -> 2DArray beyond one layer). The native wgpu 31 field is not relayed
-/// yet — resolved packer-side, shared by device and surface.
+/// WGPUTextureBindingViewDimension) packer-side: explicit value if chained
+/// and defined, otherwise derived from the dimension type (1D / 3D /
+/// multisample -> 2D; 2D -> 2DArray beyond one layer) — the same rule
+/// wgpu-core applies when it derives the dimension itself. The chained
+/// value is also relayed to wgpu-core in `wgt::TextureDescriptor`; this
+/// resolution serves the surface textures and the adapters that report no
+/// binding view dimension (`ARBITRARY_BINDING_VIEW_DIMENSIONS`).
 pub fn resolve_texture_binding_view_dimension(
     dimension: native::WGPUTextureDimension,
     sample_count: u32,
@@ -2917,5 +2969,79 @@ mod tests {
             map_vertex_format(native::WGPUVertexFormat_Snorm10_10_10_2),
             Ok(wgt::VertexFormat::Snorm10_10_10_2)
         );
+    }
+
+    #[test]
+    fn texture_component_swizzle_undefined_maps_to_channel_identity() {
+        // Undefined keeps the channel's own component, so the header's
+        // zero-initialized struct is the identity swizzle.
+        let mut swizzle = native::WGPUTextureComponentSwizzle {
+            r: native::WGPUComponentSwizzle_Undefined,
+            g: native::WGPUComponentSwizzle_Zero,
+            b: native::WGPUComponentSwizzle_One,
+            a: native::WGPUComponentSwizzle_Undefined,
+        };
+        assert_eq!(
+            map_texture_component_swizzle(&swizzle),
+            wgt::TextureComponentSwizzle {
+                r: wgt::ComponentSwizzle::R,
+                g: wgt::ComponentSwizzle::Zero,
+                b: wgt::ComponentSwizzle::One,
+                a: wgt::ComponentSwizzle::A,
+            }
+        );
+        for (native_value, wgt_value) in [
+            (native::WGPUComponentSwizzle_Zero, wgt::ComponentSwizzle::Zero),
+            (native::WGPUComponentSwizzle_One, wgt::ComponentSwizzle::One),
+            (native::WGPUComponentSwizzle_R, wgt::ComponentSwizzle::R),
+            (native::WGPUComponentSwizzle_G, wgt::ComponentSwizzle::G),
+            (native::WGPUComponentSwizzle_B, wgt::ComponentSwizzle::B),
+            (native::WGPUComponentSwizzle_A, wgt::ComponentSwizzle::A),
+        ] {
+            swizzle.r = native_value;
+            swizzle.g = native_value;
+            swizzle.b = native_value;
+            swizzle.a = native_value;
+            assert_eq!(
+                map_texture_component_swizzle(&swizzle),
+                wgt::TextureComponentSwizzle {
+                    r: wgt_value,
+                    g: wgt_value,
+                    b: wgt_value,
+                    a: wgt_value,
+                },
+                "every channel set to {native_value}"
+            );
+        }
+        // Every component Undefined: the identity swizzle.
+        assert_eq!(
+            map_texture_component_swizzle(&native::WGPUTextureComponentSwizzle {
+                r: native::WGPUComponentSwizzle_Undefined,
+                g: native::WGPUComponentSwizzle_Undefined,
+                b: native::WGPUComponentSwizzle_Undefined,
+                a: native::WGPUComponentSwizzle_Undefined,
+            }),
+            wgt::TextureComponentSwizzle::default()
+        );
+    }
+
+    #[test]
+    fn to_native_texture_view_dimension_covers_every_variant() {
+        for (wgt_value, native_value) in [
+            (wgt::TextureViewDimension::D1, native::WGPUTextureViewDimension_1D),
+            (wgt::TextureViewDimension::D2, native::WGPUTextureViewDimension_2D),
+            (
+                wgt::TextureViewDimension::D2Array,
+                native::WGPUTextureViewDimension_2DArray,
+            ),
+            (wgt::TextureViewDimension::Cube, native::WGPUTextureViewDimension_Cube),
+            (
+                wgt::TextureViewDimension::CubeArray,
+                native::WGPUTextureViewDimension_CubeArray,
+            ),
+            (wgt::TextureViewDimension::D3, native::WGPUTextureViewDimension_3D),
+        ] {
+            assert_eq!(to_native_texture_view_dimension(wgt_value), native_value);
+        }
     }
 }

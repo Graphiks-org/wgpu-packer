@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wgpu_packer::native::*;
@@ -98,6 +99,85 @@ unsafe fn request_first_device(adapter: WGPUAdapter) -> WGPUDevice {
     cb_info.userdata1 = &mut slot as *mut usize as *mut core::ffi::c_void;
     wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
     slot as WGPUDevice
+}
+
+/// Uncaptured errors reported by a device, for the oracles that assert on
+/// what the engine reported: creation entry points return non-nullable
+/// handles, so an invalid object shows only through its error.
+#[derive(Clone, Default)]
+struct ReportedErrors(Arc<Mutex<Vec<(WGPUErrorType, String)>>>);
+
+impl ReportedErrors {
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn last_type(&self) -> Option<WGPUErrorType> {
+        self.0.lock().unwrap().last().map(|(typ, _)| *typ)
+    }
+
+    /// Every message so far, for assertion failure diagnostics.
+    fn describe(&self) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(typ, message)| format!("[type {}] {message}", *typ))
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+}
+
+/// Requests a device on `adapter` whose uncaptured errors are collected in
+/// the returned `ReportedErrors` (synchronous, AllowSpontaneous).
+///
+/// SAFETY: the collector must outlive the device.
+unsafe fn request_device_collecting_errors(adapter: WGPUAdapter) -> (WGPUDevice, ReportedErrors) {
+    unsafe extern "C" fn on_device(
+        _status: WGPURequestDeviceStatus,
+        device: WGPUDevice,
+        _message: WGPUStringView,
+        userdata1: *mut core::ffi::c_void,
+        _u2: *mut core::ffi::c_void,
+    ) {
+        *(userdata1 as *mut usize) = device as usize;
+    }
+    unsafe extern "C" fn on_uncaptured_error(
+        _device: *const WGPUDevice,
+        typ: WGPUErrorType,
+        message: WGPUStringView,
+        userdata1: *mut core::ffi::c_void,
+        _u2: *mut core::ffi::c_void,
+    ) {
+        let sink = &*(userdata1 as *const Mutex<Vec<(WGPUErrorType, String)>>);
+        let text = String::from_utf8_lossy(&string_view_bytes(&message)).into_owned();
+        sink.lock().unwrap().push((typ, text));
+    }
+    let errors = ReportedErrors::default();
+    let mut slot: usize = 0;
+    let mut desc = zeroed::<WGPUDeviceDescriptor>();
+    desc.uncapturedErrorCallbackInfo.callback = Some(on_uncaptured_error);
+    // The heap allocation of `errors`' Arc, kept alive by the collector.
+    desc.uncapturedErrorCallbackInfo.userdata1 =
+        Arc::as_ptr(&errors.0) as *mut core::ffi::c_void;
+    desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    let mut cb_info = zeroed::<WGPURequestDeviceCallbackInfo>();
+    cb_info.mode = WGPUCallbackMode_AllowSpontaneous;
+    cb_info.callback = Some(on_device);
+    cb_info.userdata1 = &mut slot as *mut usize as *mut core::ffi::c_void;
+    wgpu_packer::wgpuAdapterRequestDevice(adapter, Some(&desc), cb_info);
+    (slot as WGPUDevice, errors)
+}
+
+/// A `WGPUTextureDescriptor` carrying the `WGPU_TEXTURE_DESCRIPTOR_INIT`
+/// defaults (2D, one mip level, one sample). A zeroed struct makes
+/// wgpu-core reject the texture: 0 mip levels and 0 samples are invalid.
+fn texture_descriptor_defaults() -> WGPUTextureDescriptor {
+    let mut desc: WGPUTextureDescriptor = unsafe { zeroed() };
+    desc.dimension = WGPUTextureDimension_2D;
+    desc.mipLevelCount = 1;
+    desc.sampleCount = 1;
+    desc
 }
 
 #[test]
@@ -1231,13 +1311,12 @@ fn texture_binding_view_dimension_explicit_and_derived() {
             common::release_instance(instance);
             return;
         };
-        let device = request_first_device(adapter);
-        assert!(!device.is_null());
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "device required for the binding view dimension oracle");
 
         // 2D with one layer, no chain: derivation -> 2D.
-        let mut desc = zeroed::<WGPUTextureDescriptor>();
+        let mut desc = texture_descriptor_defaults();
         desc.usage = WGPUTextureUsage_TextureBinding;
-        desc.dimension = WGPUTextureDimension_2D;
         desc.size = WGPUExtent3D {
             width: 4,
             height: 4,
@@ -1282,10 +1361,115 @@ fn texture_binding_view_dimension_explicit_and_derived() {
         );
         wgpu_packer::wgpuTextureRelease(one_d);
 
+        // Creation entry points are not nullable: a valid texture shows
+        // through the absence of a reported error.
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
         wgpu_packer::wgpuDeviceRelease(device);
         release_adapters(&adapters);
         common::release_instance(instance);
     }
+}
+
+/// The chained WGPUTextureComponentSwizzleDescriptor reaches wgpu-core: an
+/// identity swizzle is accepted on any device, while a non-identity one
+/// without the TextureComponentSwizzle feature is rejected by the engine's
+/// own validation (exactly one uncaptured validation error) — proof that
+/// the chain is relayed, not ignored.
+#[test]
+fn texture_view_swizzle_chain_is_honoured() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        // No feature requested: TextureComponentSwizzle is off.
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut tdesc = texture_descriptor_defaults();
+        tdesc.usage = WGPUTextureUsage_TextureBinding;
+        tdesc.size = WGPUExtent3D {
+            width: 4,
+            height: 4,
+            depthOrArrayLayers: 1,
+        };
+        tdesc.format = WGPUTextureFormat_RGBA8Unorm;
+        let texture = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&tdesc));
+        assert!(!texture.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "a valid texture: {}", errors.describe());
+
+        // Identity {R, G, B, A}: accepted, nothing reported.
+        let identity_view = create_swizzled_view(
+            texture,
+            WGPUComponentSwizzle_R,
+            WGPUComponentSwizzle_G,
+            WGPUComponentSwizzle_B,
+            WGPUComponentSwizzle_A,
+        );
+        assert!(!identity_view.is_null(), "identity swizzle needs no feature");
+        assert_eq!(errors.count(), 0, "no error for identity: {}", errors.describe());
+        wgpu_packer::wgpuTextureViewRelease(identity_view);
+
+        // Non-identity {B, G, R, A}: wgpu-core's own validation reports the
+        // missing feature. wgpuTextureCreateView is not nullable, so the
+        // failure is the reported error, not the returned handle.
+        let swizzled = create_swizzled_view(
+            texture,
+            WGPUComponentSwizzle_B,
+            WGPUComponentSwizzle_G,
+            WGPUComponentSwizzle_R,
+            WGPUComponentSwizzle_A,
+        );
+        assert_eq!(errors.count(), 1, "exactly one uncaptured error: {}", errors.describe());
+        assert_eq!(
+            errors.last_type(),
+            Some(WGPUErrorType_Validation),
+            "a validation error, not an internal one: {}",
+            errors.describe()
+        );
+        wgpu_packer::wgpuTextureViewRelease(swizzled);
+
+        // Header defaults (every component Undefined) = identity: accepted.
+        let default_view = create_swizzled_view(
+            texture,
+            WGPUComponentSwizzle_Undefined,
+            WGPUComponentSwizzle_Undefined,
+            WGPUComponentSwizzle_Undefined,
+            WGPUComponentSwizzle_Undefined,
+        );
+        assert!(!default_view.is_null());
+        assert_eq!(errors.count(), 1, "Undefined is identity: {}", errors.describe());
+        wgpu_packer::wgpuTextureViewRelease(default_view);
+
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// Creates a view of `texture` with the given chained
+/// WGPUTextureComponentSwizzleDescriptor.
+unsafe fn create_swizzled_view(
+    texture: WGPUTexture,
+    r: WGPUComponentSwizzle,
+    g: WGPUComponentSwizzle,
+    b: WGPUComponentSwizzle,
+    a: WGPUComponentSwizzle,
+) -> WGPUTextureView {
+    let mut chained: WGPUTextureComponentSwizzleDescriptor = zeroed();
+    chained.chain.sType = WGPUSType_TextureComponentSwizzleDescriptor;
+    chained.swizzle = WGPUTextureComponentSwizzle { r, g, b, a };
+    let mut vdesc = zeroed::<WGPUTextureViewDescriptor>();
+    // The WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT defaults (0 is invalid).
+    vdesc.mipLevelCount = WGPU_MIP_LEVEL_COUNT_UNDEFINED;
+    vdesc.arrayLayerCount = WGPU_ARRAY_LAYER_COUNT_UNDEFINED;
+    vdesc.nextInChain = &mut chained.chain;
+    wgpu_packer::wgpuTextureCreateView(texture, Some(&vdesc))
 }
 
 /// Header defaults in binding layouts
@@ -1301,7 +1485,7 @@ fn bind_group_layout_defaults_and_storage_binding_usage() {
             common::release_instance(instance);
             return;
         };
-        let device = request_first_device(adapter);
+        let (device, errors) = request_device_collecting_errors(adapter);
         assert!(!device.is_null(), "device required for the binding layouts oracle");
 
         // Slot 0: texture with the header INIT macros' defaults
@@ -1324,8 +1508,7 @@ fn bind_group_layout_defaults_and_storage_binding_usage() {
         // Sampled texture + storage texture: the
         // WGPUTextureUsage_StorageBinding bit must survive the mapping,
         // otherwise wgpu-core rejects the bind group.
-        let mut tdesc = zeroed::<WGPUTextureDescriptor>();
-        tdesc.dimension = WGPUTextureDimension_2D;
+        let mut tdesc = texture_descriptor_defaults();
         tdesc.size = WGPUExtent3D {
             width: 4,
             height: 4,
@@ -1358,6 +1541,9 @@ fn bind_group_layout_defaults_and_storage_binding_usage() {
             !bind_group.is_null(),
             "valid bind group: 2D defaults + StorageBinding usage relayed"
         );
+        // Creation entry points are not nullable: validity shows through the
+        // absence of a reported error.
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
 
         wgpu_packer::wgpuBindGroupRelease(bind_group);
         wgpu_packer::wgpuTextureViewRelease(storage_view);

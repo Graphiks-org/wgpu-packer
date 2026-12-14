@@ -235,7 +235,9 @@ pub(crate) struct TextureData {
     pub(crate) mip_level_count: u32,
     pub(crate) sample_count: u32,
     /// Resolved dimension of the binding views (chained webgpu.h
-    /// WGPUTextureBindingViewDimension).
+    /// WGPUTextureBindingViewDimension, or the derivation rule when the
+    /// chain is absent). Reported when wgpu-core resolves none for the
+    /// texture (adapters with arbitrary binding view dimensions).
     pub(crate) texture_binding_view_dimension: native::WGPUTextureViewDimension,
 }
 
