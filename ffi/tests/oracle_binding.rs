@@ -1290,7 +1290,7 @@ fn texture_binding_view_dimension_explicit_and_derived() {
 
 /// Header defaults in binding layouts
 /// (viewDimension Undefined "defaults to 2D") and StorageBinding usage
-/// relayed — wgpu 30 requires it on the view at bind group time.
+/// relayed — wgpu requires it on the view at bind group time.
 #[test]
 fn bind_group_layout_defaults_and_storage_binding_usage() {
     unsafe {
@@ -1323,7 +1323,7 @@ fn bind_group_layout_defaults_and_storage_binding_usage() {
 
         // Sampled texture + storage texture: the
         // WGPUTextureUsage_StorageBinding bit must survive the mapping,
-        // otherwise wgc 30 rejects the bind group.
+        // otherwise wgpu-core rejects the bind group.
         let mut tdesc = zeroed::<WGPUTextureDescriptor>();
         tdesc.dimension = WGPUTextureDimension_2D;
         tdesc.size = WGPUExtent3D {
@@ -1557,7 +1557,7 @@ fn map_async_whole_map_size() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression tests — independent review, 2026-11-18 (D1 + D3)
+// Regression tests
 // ---------------------------------------------------------------------------
 
 /// webgpu.h declares `WGPUStatus wgpu{Adapter,Device}GetLimits(...)` with
@@ -1992,6 +1992,69 @@ fn lost_device_rejects_passthrough_and_map_without_panic() {
     }
 }
 
+/// A render bundle encoder whose descriptor fails validation reports ONE
+/// error, at creation — the behaviour the packer had before its port to
+/// wgpu-core 31. Finishing the failed encoder returns NULL and raises
+/// nothing more: wgpu-core's placeholder encoder would otherwise report a
+/// second error ("already ended") at finish.
+#[test]
+fn render_bundle_encoder_creation_error_reports_once() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        static UNCAPPED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_uncaptured_error(
+            _device: *const WGPUDevice,
+            _typ: WGPUErrorType,
+            _message: WGPUStringView,
+            _u1: *mut core::ffi::c_void,
+            _u2: *mut core::ffi::c_void,
+        ) {
+            UNCAPPED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut slot: usize = 0;
+        request_device_with_handlers(adapter, on_uncaptured_error, None, &mut slot);
+        let device = slot as WGPUDevice;
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        // A depth format is not a color attachment: the descriptor is rejected.
+        let mut color_format = WGPUTextureFormat_Depth24Plus;
+        let mut desc = zeroed::<WGPURenderBundleEncoderDescriptor>();
+        desc.colorFormats = &mut color_format;
+        desc.colorFormatCount = 1;
+        desc.sampleCount = 1;
+        let encoder = wgpu_packer::wgpuDeviceCreateRenderBundleEncoder(device, Some(&desc));
+        assert_eq!(
+            UNCAPPED.load(Ordering::SeqCst),
+            1,
+            "the invalid descriptor reports one error, at creation"
+        );
+
+        let bundle_desc = zeroed::<WGPURenderBundleDescriptor>();
+        let bundle = wgpu_packer::wgpuRenderBundleEncoderFinish(encoder, Some(&bundle_desc));
+        wgpu_packer::wgpuRenderBundleEncoderRelease(encoder);
+        if !bundle.is_null() {
+            wgpu_packer::wgpuRenderBundleRelease(bundle);
+        }
+        assert!(bundle.is_null(), "finishing a failed encoder returns NULL");
+        assert_eq!(
+            UNCAPPED.load(Ordering::SeqCst),
+            1,
+            "finish raises no second error"
+        );
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// A `WGPUFutureWaitInfo` array is reusable across WaitAny calls: an entry
 /// that did not complete must be reset to 0 — a stale 1 from a previous
 /// call would report a completion that did not happen.
@@ -2110,7 +2173,7 @@ fn map_async_validation_error_single_channel() {
     }
 }
 
-/// D2-A: every entry point contains its panics at the ABI boundary — a
+/// Every entry point contains its panics at the ABI boundary — a
 /// null handle (the zero-initialized C idiom) returns the type's error
 /// value instead of killing the process.
 #[test]

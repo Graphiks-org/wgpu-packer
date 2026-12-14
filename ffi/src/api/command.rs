@@ -557,9 +557,15 @@ pub unsafe extern "C" fn wgpuCommandEncoderTransitionResources(
         let buffers: Vec<wgt::BufferTransition<Arc<wgc::resource::Buffer>>> =
             make_slice(buffer_transitions, buffer_transition_count)
                 .iter()
-                .map(|transition| wgt::BufferTransition {
-                    buffer: transition.buffer.as_ref().expect("invalid buffer").inner.clone(),
-                    state: wgt::BufferUses::from_bits_retain(transition.state as u16),
+                .map(|transition| {
+                    // BufferUses kept its bit values in wgpu 31: the C flags
+                    // are still mapped bit for bit, unknown bits retained as
+                    // before (the texture flags were renumbered and are mapped
+                    // by name below).
+                    wgt::BufferTransition {
+                        buffer: transition.buffer.as_ref().expect("invalid buffer").inner.clone(),
+                        state: wgt::BufferUses::from_bits_retain(transition.state as u16),
+                    }
                 })
                 .collect();
 

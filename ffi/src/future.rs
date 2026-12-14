@@ -1,7 +1,7 @@
 //! Packer-side future registry — webgpu.h "Asynchronous-Operations".
 //!
-//! wgpu-core 30 exposes no future infrastructure: every async entry
-//! point registers a future here and completes it when wgc resolves
+//! wgpu-core exposes no future infrastructure: every async entry
+//! point registers a future here and completes it when wgpu-core resolves
 //! the operation. Callback delivery follows the `WGPUCallbackMode` chosen by
 //! the consumer:
 //! - `AllowSpontaneous`: fired as soon as it completes (during the poll that

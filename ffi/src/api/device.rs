@@ -440,13 +440,22 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderBundleEncoder(
             .and_then(|extras| std::num::NonZeroU32::new(extras.multiview)),
         };
 
-        // wgpu-core validates the descriptor against the device here and routes
-        // any error to the device error bridge, handing back a dummy encoder:
-        // the C contract returns a handle, it does not abort.
-        let encoder = device.inner.create_render_bundle_encoder(&desc);
+        // wgpu-core routes the descriptor error to the device error bridge and
+        // hands back a placeholder encoder. The placeholder is not exposed: a
+        // failed creation leaves the handle empty (as before the port), so
+        // Finish returns NULL instead of raising a second "already ended"
+        // error on the placeholder. The C contract returns a handle, it does
+        // not abort.
+        let (encoder, failed) =
+            observe_engine_call(|| device.inner.create_render_bundle_encoder(&desc));
+        let live = failed || !device.inner.is_valid();
 
         Arc::into_raw(Arc::new(WGPURenderBundleEncoderImpl {
-            encoder: Box::into_raw(Box::new(Some(Box::into_raw(encoder)))),
+            encoder: Box::into_raw(Box::new(if live {
+                None
+            } else {
+                Some(Box::into_raw(encoder))
+            })),
         }))
         },
     )

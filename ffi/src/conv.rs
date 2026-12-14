@@ -1337,7 +1337,7 @@ pub fn write_adapter_info(out: &mut native::WGPUAdapterInfo, info: &wgt::Adapter
     out.adapterType = map_adapter_type(info.device_type);
     out.vendorID = info.vendor;
     out.deviceID = info.device;
-    // wgpu-types 30 carries the subgroup size range; report it instead of
+    // wgpu-types carries the subgroup size range; report it instead of
     // leaving whatever the caller had in the struct.
     out.subgroupMinSize = info.subgroup_min_size;
     out.subgroupMaxSize = info.subgroup_max_size;
@@ -2567,8 +2567,9 @@ mod tests {
         assert!(flags.contains(wgt::InstanceFlags::STRICT_WEBGPU_COMPLIANCE));
     }
 
-    /// Regression (independent review): the P010 constant and feature are
-    /// advertised, but map_texture_format panicked on the very value that
+    /// A texture format advertised in the C enum must map back without
+    /// panicking: the P010 constant and feature are advertised, but
+    /// map_texture_format panicked on the very value that
     /// to_native_texture_format emits.
     #[test]
     fn p010_round_trips() {

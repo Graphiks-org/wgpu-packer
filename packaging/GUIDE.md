@@ -95,8 +95,8 @@ Android: `-llog -landroid` · Windows MSVC: `user32 gdi32 dxgi d3d12 dxguid` · 
   equivalent of ProcessEvents. Unknown, already delivered, null or
   duplicate futures → `WGPUWaitStatus_Error`. Callbacks not delivered at
   instance destruction are silently canceled.
-- **No entry point aborts on a caught panic** (D2 of the independent
-  review): every `extern "C"` boundary contains its panics — a null
+- **No entry point aborts on a caught panic**: every `extern "C"`
+  boundary contains its panics — a null
   handle, an invalid enum value or an internal invariant failure logs an
   error and returns the type's error value (`NULL` handle, error status,
   0, `false`, the null future). Use-after-release of a handle is memory

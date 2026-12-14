@@ -198,16 +198,21 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderFinish(
         || {
 
         let bundle = bundle.as_ref().expect("invalid render bundle");
-        let encoder = bundle.encoder.as_mut().expect("invalid render bundle");
-        let encoder = encoder.take().expect("invalid render bundle");
-        let mut encoder = unsafe { Box::from_raw(encoder) };
-
+        let slot = bundle.encoder.as_mut().expect("invalid render bundle");
         let desc = match descriptor {
             Some(descriptor) => wgt::RenderBundleDescriptor {
                 label: string_view_into_label(descriptor.label),
             },
             None => wgt::RenderBundleDescriptor::default(),
         };
+
+        // An empty slot: the encoder creation failed and was reported then.
+        // Nothing to finish — NULL, no second error.
+        let Some(encoder) = slot.take() else {
+            log::error!("wgpuRenderBundleEncoderFinish: the encoder creation failed");
+            return std::ptr::null_mut();
+        };
+        let mut encoder = unsafe { Box::from_raw(encoder) };
 
         // WebGPU semantics: content validation of a render bundle is a
         // record-time error, delivered by wgpu-core to the device error
