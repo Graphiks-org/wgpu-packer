@@ -180,6 +180,76 @@ fn texture_descriptor_defaults() -> WGPUTextureDescriptor {
     desc
 }
 
+struct PanicRecorder {
+    armed: bool,
+    messages: Vec<String>,
+}
+
+thread_local! {
+    static PANIC_RECORDER: std::cell::RefCell<PanicRecorder> = std::cell::RefCell::new(
+        PanicRecorder {
+            armed: false,
+            messages: Vec::new(),
+        }
+    );
+}
+
+/// Installs, once per process, a panic hook that records on each thread the
+/// panics caught by the packer's FFI wrapper: a contained panic is a
+/// silently dropped call at the C ABI, invisible to the error callbacks.
+/// Recording is armed only inside `contained_panics`, on the calling
+/// thread; every other panic still reaches the previously installed hook.
+fn install_panic_recorder() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            PANIC_RECORDER.with(|cell| {
+                if cell.borrow().armed {
+                    let payload = info.payload();
+                    let text = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "<non-textual panic>".into());
+                    cell.borrow_mut().messages.push(format!(
+                        "{}: {text}",
+                        info.location().map(|l| l.to_string()).unwrap_or_default()
+                    ));
+                }
+            });
+            previous(info);
+        }));
+    });
+}
+
+/// Runs `f` and returns the panics the FFI wrapper contained on this
+/// thread meanwhile.
+fn contained_panics<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    install_panic_recorder();
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            PANIC_RECORDER.with_borrow_mut(|recorder| recorder.armed = false);
+        }
+    }
+    let _disarm = Disarm;
+    PANIC_RECORDER.with_borrow_mut(|recorder| recorder.armed = true);
+    let result = f();
+    let messages = PANIC_RECORDER.with_borrow_mut(|recorder| {
+        recorder.armed = false;
+        std::mem::take(&mut recorder.messages)
+    });
+    (result, messages)
+}
+
+/// Runs `f`, which must not have any panic contained by the FFI wrapper.
+fn without_contained_panics<R>(f: impl FnOnce() -> R) -> R {
+    let (result, panics) = contained_panics(f);
+    assert!(panics.is_empty(), "contained panics: {panics:?}");
+    result
+}
+
 #[test]
 fn instance_lifecycle_enumeration_and_string_conversion() {
     unsafe {
@@ -2235,6 +2305,175 @@ fn render_bundle_encoder_creation_error_reports_once() {
             "finish raises no second error"
         );
 
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// The three debug marker entry points of a render bundle encoder reach
+/// wgpu-core: a balanced sequence finishes into a bundle with nothing
+/// reported, while a pop without a push is rejected by the engine's own
+/// validation at finish (exactly one uncaptured validation error).
+#[test]
+fn render_bundle_debug_markers_and_unbalanced_pop() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut color_format = WGPUTextureFormat_RGBA8Unorm;
+        let mut desc = zeroed::<WGPURenderBundleEncoderDescriptor>();
+        desc.colorFormats = &mut color_format;
+        desc.colorFormatCount = 1;
+        desc.sampleCount = 1;
+        let bundle_desc = zeroed::<WGPURenderBundleDescriptor>();
+
+        // Balanced: push, marker, pop -> a bundle, nothing reported.
+        let balanced = wgpu_packer::wgpuDeviceCreateRenderBundleEncoder(device, Some(&desc));
+        assert!(!balanced.is_null(), "{}", errors.describe());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuRenderBundleEncoderPushDebugGroup(balanced, sv(b"bundle-group"));
+            wgpu_packer::wgpuRenderBundleEncoderInsertDebugMarker(balanced, sv(b"bundle-marker"));
+            wgpu_packer::wgpuRenderBundleEncoderPopDebugGroup(balanced);
+        });
+        let bundle = wgpu_packer::wgpuRenderBundleEncoderFinish(balanced, Some(&bundle_desc));
+        wgpu_packer::wgpuRenderBundleEncoderRelease(balanced);
+        assert!(!bundle.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        wgpu_packer::wgpuRenderBundleRelease(bundle);
+
+        // A pop without a push: wgpu-core's validation at finish. Content
+        // validation is a record-time error: finish still returns a bundle
+        // (invalid), exactly like any other invalid content.
+        let unbalanced = wgpu_packer::wgpuDeviceCreateRenderBundleEncoder(device, Some(&desc));
+        assert!(!unbalanced.is_null());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuRenderBundleEncoderPopDebugGroup(unbalanced);
+        });
+        // Nothing is reported before finish: the balance is checked there.
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        let rejected = wgpu_packer::wgpuRenderBundleEncoderFinish(unbalanced, Some(&bundle_desc));
+        wgpu_packer::wgpuRenderBundleEncoderRelease(unbalanced);
+        assert_eq!(errors.count(), 1, "exactly one error, at finish: {}", errors.describe());
+        assert_eq!(
+            errors.last_type(),
+            Some(WGPUErrorType_Validation),
+            "{}",
+            errors.describe()
+        );
+        if !rejected.is_null() {
+            wgpu_packer::wgpuRenderBundleRelease(rejected);
+        }
+
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A vertex or index binding of size 0 is a valid binding for wgpu 31
+/// (wgpu-core relocates it to the end of the buffer): accepted on a render
+/// pass and on a render bundle encoder, with nothing reported and no call
+/// dropped by a contained panic.
+#[test]
+fn zero_size_vertex_and_index_bindings_are_accepted() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+        bdesc.size = 16;
+        bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_Index;
+        let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+        assert!(!buffer.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // Render pass: a 4x4 RGBA8 attachment to begin on.
+        let mut tdesc = texture_descriptor_defaults();
+        tdesc.usage = WGPUTextureUsage_RenderAttachment;
+        tdesc.size = WGPUExtent3D {
+            width: 4,
+            height: 4,
+            depthOrArrayLayers: 1,
+        };
+        tdesc.format = WGPUTextureFormat_RGBA8Unorm;
+        let target = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&tdesc));
+        assert!(!target.is_null(), "{}", errors.describe());
+        let view = wgpu_packer::wgpuTextureCreateView(target, None);
+        assert!(!view.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        let mut attachment = zeroed::<WGPURenderPassColorAttachment>();
+        attachment.view = view;
+        attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        attachment.loadOp = WGPULoadOp_Clear;
+        attachment.storeOp = WGPUStoreOp_Store;
+        let mut rdesc = zeroed::<WGPURenderPassDescriptor>();
+        rdesc.colorAttachments = &attachment;
+        rdesc.colorAttachmentCount = 1;
+
+        let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
+        assert!(!encoder.is_null(), "{}", errors.describe());
+        let pass = wgpu_packer::wgpuCommandEncoderBeginRenderPass(encoder, Some(&rdesc));
+        assert!(!pass.is_null(), "{}", errors.describe());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuRenderPassEncoderSetVertexBuffer(pass, 0, buffer, 0, 0);
+            wgpu_packer::wgpuRenderPassEncoderSetIndexBuffer(
+                pass,
+                buffer,
+                WGPUIndexFormat_Uint16,
+                0,
+                0,
+            );
+        });
+        wgpu_packer::wgpuRenderPassEncoderEnd(pass);
+        wgpu_packer::wgpuRenderPassEncoderRelease(pass);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+
+        // Render bundle encoder.
+        let mut color_format = WGPUTextureFormat_RGBA8Unorm;
+        let mut bdesc = zeroed::<WGPURenderBundleEncoderDescriptor>();
+        bdesc.colorFormats = &mut color_format;
+        bdesc.colorFormatCount = 1;
+        bdesc.sampleCount = 1;
+        let bundle_encoder = wgpu_packer::wgpuDeviceCreateRenderBundleEncoder(device, Some(&bdesc));
+        assert!(!bundle_encoder.is_null(), "{}", errors.describe());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuRenderBundleEncoderSetVertexBuffer(bundle_encoder, 0, buffer, 0, 0);
+            wgpu_packer::wgpuRenderBundleEncoderSetIndexBuffer(
+                bundle_encoder,
+                buffer,
+                WGPUIndexFormat_Uint16,
+                0,
+                0,
+            );
+        });
+        let bundle_desc = zeroed::<WGPURenderBundleDescriptor>();
+        let bundle =
+            wgpu_packer::wgpuRenderBundleEncoderFinish(bundle_encoder, Some(&bundle_desc));
+        wgpu_packer::wgpuRenderBundleEncoderRelease(bundle_encoder);
+        assert!(!bundle.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        wgpu_packer::wgpuRenderBundleRelease(bundle);
+
+        wgpu_packer::wgpuTextureViewRelease(view);
+        wgpu_packer::wgpuTextureRelease(target);
+        wgpu_packer::wgpuBufferRelease(buffer);
         wgpu_packer::wgpuDeviceRelease(device);
         release_adapters(&adapters);
         common::release_instance(instance);

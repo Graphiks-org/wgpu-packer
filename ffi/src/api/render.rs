@@ -47,11 +47,11 @@ impl std::fmt::Display for MaxDrawCountExceeded {
 }
 impl std::error::Error for MaxDrawCountExceeded {}
 
-/// webgpu.h: a size of 0 is invalid, `WGPU_WHOLE_SIZE` means "up to the end"
-/// (wgpu-core: None).
+/// webgpu.h: `WGPU_WHOLE_SIZE` means "up to the end" (wgpu-core: None);
+/// any other size, 0 included, is relayed as is — wgpu 31 accepts an empty
+/// vertex or index binding.
 fn map_binding_size(size: u64) -> Option<u64> {
     match size {
-        0 => panic!("invalid size"),
         conv::WGPU_WHOLE_SIZE => None,
         _ => Some(size),
     }
@@ -230,44 +230,47 @@ pub unsafe extern "C" fn wgpuRenderBundleEncoderFinish(
 
 #[no_mangle]
 pub unsafe extern "C" fn wgpuRenderBundleEncoderInsertDebugMarker(
-    _bundle: native::WGPURenderBundleEncoder,
-    _marker_label: native::WGPUStringView,
+    bundle: native::WGPURenderBundleEncoder,
+    marker_label: native::WGPUStringView,
 ) {
     crate::ffi_utils::contain_entry(
         "wgpuRenderBundleEncoderInsertDebugMarker",
         (),
         || {
 
-        // Not relayed to wgpu-core yet: the marker is accepted and ignored.
+        let bundle = bundle.as_ref().expect("invalid render bundle");
+        bundle_encoder(bundle).insert_debug_marker(string_view_into_str(marker_label).unwrap_or(""));
         },
     )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wgpuRenderBundleEncoderPopDebugGroup(
-    _bundle: native::WGPURenderBundleEncoder,
+    bundle: native::WGPURenderBundleEncoder,
 ) {
     crate::ffi_utils::contain_entry(
         "wgpuRenderBundleEncoderPopDebugGroup",
         (),
         || {
 
-        // Not relayed to wgpu-core yet: accepted and ignored.
+        let bundle = bundle.as_ref().expect("invalid render bundle");
+        bundle_encoder(bundle).pop_debug_group();
         },
     )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wgpuRenderBundleEncoderPushDebugGroup(
-    _bundle: native::WGPURenderBundleEncoder,
-    _group_label: native::WGPUStringView,
+    bundle: native::WGPURenderBundleEncoder,
+    group_label: native::WGPUStringView,
 ) {
     crate::ffi_utils::contain_entry(
         "wgpuRenderBundleEncoderPushDebugGroup",
         (),
         || {
 
-        // Not relayed to wgpu-core yet: accepted and ignored.
+        let bundle = bundle.as_ref().expect("invalid render bundle");
+        bundle_encoder(bundle).push_debug_group(string_view_into_str(group_label).unwrap_or(""));
         },
     )
 }
