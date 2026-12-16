@@ -207,8 +207,13 @@ pub(crate) unsafe fn fill_surface_capabilities_color_spaces(
                          (call wgpuSurfaceCapabilitiesColorSpacesFreeMembers between calls) — leaked"
                     );
                 }
+                // No entry: no pointer, like the sibling arrays.
                 (*node).formatCapabilityCount = entries.len();
-                (*node).formatCapabilities = entries.as_ptr();
+                (*node).formatCapabilities = if entries.is_empty() {
+                    std::ptr::null()
+                } else {
+                    entries.as_ptr()
+                };
                 mem::forget(entries);
             }
         }

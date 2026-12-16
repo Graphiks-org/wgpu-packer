@@ -3329,19 +3329,28 @@ fn tlas_bind_group_chain_binds_one_or_many() {
             common::release_instance(instance);
             return;
         }
-        // An array of two TLAS needs two elements per stage.
-        let array_supported =
-            adapter_native.maxBindingArrayAccelerationStructureElementsPerShaderStage >= 2;
+        // An array of two TLAS needs two elements per stage and the binding
+        // array feature.
+        let array_supported = adapter_native
+            .maxBindingArrayAccelerationStructureElementsPerShaderStage
+            >= 2
+            && wgpu_packer::wgpuAdapterHasFeature(
+                adapter,
+                WGPUNativeFeature_AccelerationStructureBindingArray,
+            ) == 1;
 
         // The experimental opt-in and the RayQuery feature.
         let mut experimental = zeroed::<WGPUExperimentalFeaturesExtras>();
         experimental.chain.sType = WGPUSType_ExperimentalFeaturesExtras;
         experimental.enabled = 1;
-        let feature = WGPUNativeFeature_RayQuery;
+        let mut features = [
+            WGPUNativeFeature_RayQuery,
+            WGPUNativeFeature_AccelerationStructureBindingArray,
+        ];
         let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
         ddesc.nextInChain = &mut experimental.chain;
-        ddesc.requiredFeatures = &feature;
-        ddesc.requiredFeatureCount = 1;
+        ddesc.requiredFeatures = features.as_mut_ptr();
+        ddesc.requiredFeatureCount = if array_supported { 2 } else { 1 };
         ddesc.requiredLimits = &required;
         let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
         assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
@@ -3355,22 +3364,27 @@ fn tlas_bind_group_chain_binds_one_or_many() {
         assert!(!tlas.is_null() && !tlas2.is_null(), "{}", errors.describe());
         assert_eq!(errors.count(), 0, "{}", errors.describe());
 
-        // The layout: one acceleration structure binding, visible to compute.
-        let mut as_layout = zeroed::<WGPUAccelerationStructureBindingLayout>();
-        as_layout.chain.sType = WGPUSType_AccelerationStructureBindingLayout;
-        let mut lentry = zeroed::<WGPUBindGroupLayoutEntry>();
-        lentry.binding = 0;
-        lentry.visibility = WGPUShaderStage_Compute;
-        lentry.nextInChain = &mut as_layout.chain;
-        let mut ldesc = zeroed::<WGPUBindGroupLayoutDescriptor>();
-        ldesc.entries = &lentry;
-        ldesc.entryCount = 1;
-        let layout = wgpu_packer::wgpuDeviceCreateBindGroupLayout(device, Some(&ldesc));
+        // A layout with one acceleration structure binding, visible to
+        // compute: a single TLAS (0), or an array of the given size.
+        let make_layout = |binding_array_size: u32| {
+            let mut as_layout = zeroed::<WGPUAccelerationStructureBindingLayout>();
+            as_layout.chain.sType = WGPUSType_AccelerationStructureBindingLayout;
+            let mut lentry = zeroed::<WGPUBindGroupLayoutEntry>();
+            lentry.binding = 0;
+            lentry.visibility = WGPUShaderStage_Compute;
+            lentry.bindingArraySize = binding_array_size;
+            lentry.nextInChain = &mut as_layout.chain;
+            let mut ldesc = zeroed::<WGPUBindGroupLayoutDescriptor>();
+            ldesc.entries = &lentry;
+            ldesc.entryCount = 1;
+            wgpu_packer::wgpuDeviceCreateBindGroupLayout(device, Some(&ldesc))
+        };
+        let layout = make_layout(0);
         assert!(!layout.is_null(), "{}", errors.describe());
         assert_eq!(errors.count(), 0, "{}", errors.describe());
 
         // One bind group per acceleration structure entry chain given.
-        let bind_tlas = |as_chain: *mut WGPUChainedStruct| {
+        let bind_tlas = |layout: WGPUBindGroupLayout, as_chain: *mut WGPUChainedStruct| {
             let mut bentry = zeroed::<WGPUBindGroupEntry>();
             bentry.binding = 0;
             bentry.nextInChain = as_chain;
@@ -3385,22 +3399,27 @@ fn tlas_bind_group_chain_binds_one_or_many() {
         let mut as_entry = zeroed::<WGPUAccelerationStructureBindingEntry>();
         as_entry.chain.sType = WGPUSType_AccelerationStructureBindingEntry;
         as_entry.tlas = tlas;
-        let bind_group = bind_tlas(&mut as_entry.chain);
+        let bind_group = bind_tlas(layout, &mut as_entry.chain);
         assert!(!bind_group.is_null(), "{}", errors.describe());
         assert_eq!(errors.count(), 0, "one TLAS binds: {}", errors.describe());
         wgpu_packer::wgpuBindGroupRelease(bind_group);
 
-        // An array of two, when the adapter allows two per stage.
+        // An array of two, against a layout that declares the array, when
+        // the adapter allows two per stage.
         if array_supported {
+            let layout_array = make_layout(2);
+            assert!(!layout_array.is_null(), "{}", errors.describe());
+            assert_eq!(errors.count(), 0, "{}", errors.describe());
             let tlases = [tlas, tlas2];
             let mut as_array = zeroed::<WGPUAccelerationStructureBindingEntry>();
             as_array.chain.sType = WGPUSType_AccelerationStructureBindingEntry;
             as_array.tlases = tlases.as_ptr();
             as_array.tlasCount = tlases.len();
-            let bind_group = bind_tlas(&mut as_array.chain);
+            let bind_group = bind_tlas(layout_array, &mut as_array.chain);
             assert!(!bind_group.is_null(), "{}", errors.describe());
             assert_eq!(errors.count(), 0, "a TLAS array binds: {}", errors.describe());
             wgpu_packer::wgpuBindGroupRelease(bind_group);
+            wgpu_packer::wgpuBindGroupLayoutRelease(layout_array);
         }
 
         // No TLAS at all: refused packer-side (contained), no abort.
@@ -3409,7 +3428,7 @@ fn tlas_bind_group_chain_binds_one_or_many() {
         as_bare.chain.sType = WGPUSType_AccelerationStructureBindingEntry;
         as_bare.tlases = tlases_bare.as_ptr();
         as_bare.tlasCount = 0;
-        let (refused, panics) = contained_panics(|| bind_tlas(&mut as_bare.chain));
+        let (refused, panics) = contained_panics(|| bind_tlas(layout, &mut as_bare.chain));
         assert!(refused.is_null());
         assert_eq!(panics.len(), 1, "a binding without any TLAS is refused");
 
@@ -3552,28 +3571,35 @@ fn ray_tracing_pipeline_and_pass_smoke() {
         let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
         assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
 
-        let record_pass = |pop_only: bool| {
+        // Records one ray tracing pass with the given commands, ends and
+        // releases it, finishes the encoder. Returns the error count just
+        // before the finish.
+        let record_pass = |commands: &dyn Fn(WGPURayTracingPassEncoder)| {
             let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
             let pass_desc = zeroed::<WGPURayTracingPassDescriptor>();
             let pass = wgpu_packer::wgpuCommandEncoderBeginRayTracingPass(encoder, Some(&pass_desc));
-            if pop_only {
-                wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass);
-            } else {
-                wgpu_packer::wgpuRayTracingPassEncoderPushDebugGroup(pass, sv(b"rt-group"));
-                wgpu_packer::wgpuRayTracingPassEncoderInsertDebugMarker(pass, sv(b"rt-marker"));
-                wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass);
-            }
+            commands(pass);
             wgpu_packer::wgpuRayTracingPassEncoderEnd(pass);
             wgpu_packer::wgpuRayTracingPassEncoderRelease(pass);
+            let before_finish = errors.count();
             let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
             wgpu_packer::wgpuCommandEncoderRelease(encoder);
             if !commands.is_null() {
                 wgpu_packer::wgpuCommandBufferRelease(commands);
             }
+            before_finish
         };
-        without_contained_panics(|| record_pass(false));
+        without_contained_panics(|| {
+            record_pass(&|pass| {
+                wgpu_packer::wgpuRayTracingPassEncoderPushDebugGroup(pass, sv(b"rt-group"));
+                wgpu_packer::wgpuRayTracingPassEncoderInsertDebugMarker(pass, sv(b"rt-marker"));
+                wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass);
+            })
+        });
         assert_eq!(errors.count(), 0, "a clean pass: {}", errors.describe());
-        without_contained_panics(|| record_pass(true));
+        without_contained_panics(|| {
+            record_pass(&|pass| wgpu_packer::wgpuRayTracingPassEncoderPopDebugGroup(pass))
+        });
         assert_eq!(
             errors.count(),
             1,
@@ -3582,6 +3608,79 @@ fn ray_tracing_pipeline_and_pass_smoke() {
         );
         assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
 
+        // The other pass entries on a live pass: an empty bind group and an
+        // indirect buffer.
+        let ldesc = zeroed::<WGPUBindGroupLayoutDescriptor>();
+        let empty_layout = wgpu_packer::wgpuDeviceCreateBindGroupLayout(device, Some(&ldesc));
+        let mut bdesc = zeroed::<WGPUBindGroupDescriptor>();
+        bdesc.layout = empty_layout;
+        let bind_group = wgpu_packer::wgpuDeviceCreateBindGroup(device, Some(&bdesc));
+        assert!(!bind_group.is_null(), "{}", errors.describe());
+        let mut idesc = zeroed::<WGPUBufferDescriptor>();
+        idesc.size = 16;
+        idesc.usage = WGPUBufferUsage_Indirect;
+        let indirect = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&idesc));
+        assert!(!indirect.is_null(), "{}", errors.describe());
+        let mut baseline = errors.count();
+        let immediates: [u8; 4] = [1, 2, 3, 4];
+
+        // SetBindGroup is accepted before any pipeline.
+        let before_finish = record_pass(&|pass| {
+            wgpu_packer::wgpuRayTracingPassEncoderSetBindGroup(
+                pass,
+                0,
+                bind_group,
+                0,
+                std::ptr::null(),
+            )
+        });
+        assert_eq!(before_finish, baseline, "SetBindGroup: {}", errors.describe());
+        assert_eq!(errors.count(), baseline, "SetBindGroup: {}", errors.describe());
+
+        // Each refused command is one validation error, reported at finish
+        // and only there (wgpu-core validates a pass when it is encoded).
+        let cases: [&str; 3] = [
+            "TraceRays without a pipeline",
+            "SetImmediates on an unaligned offset",
+            "TraceRaysIndirect on an unaligned offset",
+        ];
+        for name in cases {
+            let commands: &dyn Fn(WGPURayTracingPassEncoder) = match name {
+                "TraceRays without a pipeline" => &|pass| {
+                    wgpu_packer::wgpuRayTracingPassEncoderTraceRays(pass, 1, 1, 1);
+                },
+                "SetImmediates on an unaligned offset" => &|pass| {
+                    wgpu_packer::wgpuRayTracingPassEncoderSetImmediates(
+                        pass,
+                        1,
+                        immediates.as_ptr() as *const core::ffi::c_void,
+                        immediates.len(),
+                    );
+                },
+                _ => &|pass| {
+                    wgpu_packer::wgpuRayTracingPassEncoderTraceRaysIndirect(pass, indirect, 1);
+                },
+            };
+            let before_finish = record_pass(commands);
+            assert_eq!(before_finish, baseline, "{name}: nothing before finish");
+            assert_eq!(
+                errors.count(),
+                baseline + 1,
+                "{name}: one error, at finish: {}",
+                errors.describe()
+            );
+            assert_eq!(
+                errors.last_type(),
+                Some(WGPUErrorType_Validation),
+                "{name}: {}",
+                errors.describe()
+            );
+            baseline += 1;
+        }
+
+        wgpu_packer::wgpuBufferRelease(indirect);
+        wgpu_packer::wgpuBindGroupRelease(bind_group);
+        wgpu_packer::wgpuBindGroupLayoutRelease(empty_layout);
         wgpu_packer::wgpuDeviceRelease(device);
         release_adapters(&adapters);
         common::release_instance(instance);
@@ -3617,6 +3716,14 @@ fn compute_subgroup_size_transitions_and_metal_buffer_smoke() {
         }
         let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
         assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+        // The backend decides which native handle exists.
+        let mut info = zeroed::<WGPUAdapterInfo>();
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetInfo(adapter, Some(&mut info)),
+            WGPUStatus_Success
+        );
+        let is_metal = info.backendType == WGPUBackendType_Metal;
+        wgpu_packer::wgpuAdapterInfoFreeMembers(info);
 
         let shader = make_compute_shader(device);
         assert!(!shader.is_null(), "{}", errors.describe());
@@ -3690,11 +3797,11 @@ fn compute_subgroup_size_transitions_and_metal_buffer_smoke() {
         wgpu_packer::wgpuCommandEncoderRelease(encoder);
         assert_eq!(errors.count(), 0, "{}", errors.describe());
 
-        // The native Metal buffer.
+        // The native Metal buffer: only the Metal backend has one.
         let native = wgpu_packer::wgpuBufferGetNativeMetalBuffer(buffer);
-        #[cfg(target_os = "macos")]
-        assert!(!native.is_null(), "a MTLBuffer on the Metal backend");
-        #[cfg(not(target_os = "macos"))]
+        if is_metal {
+            assert!(!native.is_null(), "a MTLBuffer on the Metal backend");
+        }
         let _ = native;
         let (refused, panics) =
             contained_panics(|| wgpu_packer::wgpuBufferGetNativeMetalBuffer(std::ptr::null()));

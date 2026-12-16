@@ -2071,7 +2071,8 @@ pub fn map_bind_group_layout_entry(
     external: Option<&native::WGPUExternalTextureBindingLayout>,
     acceleration_structure: Option<&native::WGPUAccelerationStructureBindingLayout>,
 ) -> wgt::BindGroupLayoutEntry {
-    // WGPUAccelerationStructureBindingLayout chain: a TLAS binding.
+    // WGPUAccelerationStructureBindingLayout chain: a TLAS binding, or an
+    // array of them when the entry's bindingArraySize is not 0.
     if let Some(acceleration_structure) = acceleration_structure {
         return wgt::BindGroupLayoutEntry {
             binding: entry.binding,
@@ -2080,7 +2081,7 @@ pub fn map_bind_group_layout_entry(
             ty: wgt::BindingType::AccelerationStructure {
                 vertex_return: acceleration_structure.vertexReturn != 0,
             },
-            count: None,
+            count: NonZeroU32::new(entry.bindingArraySize),
         };
     }
     // Standard WGPUExternalTextureBindingLayout chain: the native video path.
@@ -2477,7 +2478,7 @@ pub(crate) unsafe fn map_texture_descriptor(
 
 /// Maps the WGPUSurfaceColorManagement chain to wgpu-types' color space.
 ///
-/// `SRGB` + `Standard` is `Auto`, the wgpu 30 default. `DisplayP3` and
+/// `SRGB` + `Standard` is `Auto`, the default. `DisplayP3` and
 /// `Extended` tone mapping select the matching wide-gamut space. A request
 /// this packer cannot express is rejected rather than silently downgraded.
 fn map_surface_color_space(chain: *const native::WGPUChainedStruct) -> wgt::SurfaceColorSpace {
@@ -2870,7 +2871,7 @@ mod tests {
                 "color space {c_space:?}"
             );
         }
-        // No chain at all: wgpu 30's default.
+        // No chain at all: the default.
         assert_eq!(
             map_surface_color_space(std::ptr::null()),
             wgt::SurfaceColorSpace::Auto
@@ -3342,6 +3343,14 @@ mod tests {
         assert_eq!(
             map_bind_group_layout_entry(&entry, None, None, Some(&layout)).ty,
             wgt::BindingType::AccelerationStructure { vertex_return: false }
+        );
+
+        // An array of TLAS: the entry's bindingArraySize is the array size
+        // (wgpu-core refuses an array bound to a layout without one).
+        entry.bindingArraySize = 2;
+        assert_eq!(
+            map_bind_group_layout_entry(&entry, None, None, Some(&layout)).count,
+            std::num::NonZeroU32::new(2)
         );
     }
 

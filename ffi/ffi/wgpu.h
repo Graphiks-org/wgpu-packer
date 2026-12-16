@@ -777,8 +777,8 @@ typedef enum WGPUNativeFeature
     WGPUNativeFeature_VulkanExternalMemoryFd = 0x0003004B,
     /** Vulkan: Linux DMA-BUF import. */
     WGPUNativeFeature_VulkanExternalMemoryDmaBuf = 0x0003004C,
-    /** Experimental ray-tracing pipelines (acceleration structures are
-     * exposed; wgpu 30 has no ray-tracing pipeline creation yet). */
+    /** Experimental ray-tracing pipelines: acceleration structure bindings,
+     * ray-tracing pipelines and their passes. */
     WGPUNativeFeature_RayTracingPipelines = 0x0003004D,
     /** Uniform buffer binding arrays. */
     WGPUNativeFeature_UniformBufferBindingArrays = 0x00030044,
@@ -1262,7 +1262,8 @@ typedef enum WGPUVulkanSwapchainKind {
 typedef enum WGPUDx12AgilitySdkLoadFailure {
     /** Fall back to the system-installed D3D12 runtime. */
     WGPUDx12AgilitySdkLoadFailure_Fallback = 0,
-    /** Fail the device creation. */
+    /** Do not initialize the DX12 backend at all when the SDK fails to
+     * load: no DX12 adapter is enumerated (the instance is still created). */
     WGPUDx12AgilitySdkLoadFailure_Error = 1,
     WGPUDx12AgilitySdkLoadFailure_Force32 = 0x7FFFFFFF
 } WGPUDx12AgilitySdkLoadFailure;
@@ -1651,9 +1652,9 @@ extern "C"
     void wgpuGenerateReport(WGPUInstance instance, WGPUGlobalReport *report);
     WGPUAdapter wgpuDeviceGetAdapter(WGPUDevice device);
     /**
-     * Chainable capabilities struct for wgpuAdapterGetFormatCapabilities.
-     * This packer has no chained capability to report, so the struct carries
-     * only the chain head; the call returns a status.
+     * Capabilities struct of wgpuAdapterGetFormatCapabilities: chain a
+     * WGPUFormatCapabilities in nextInChain to receive the format's allowed
+     * usages and feature flags.
      */
     typedef struct WGPUDawnFormatCapabilities {
         WGPUChainedStruct * nextInChain;
@@ -1897,7 +1898,8 @@ WGPU_EXPORT void wgpuComputePassEncoderTransitionResources(WGPUComputePassEncode
 
 /**
  * The subgroup size a compute pipeline runs with. 0 when unknown: the
- * ComputePipelineSubgroupSize feature was not enabled on the device.
+ * ComputePipelineSubgroupSize feature was not enabled on the device, or
+ * the pipeline is invalid.
  */
 WGPU_EXPORT uint32_t wgpuComputePipelineGetSubgroupSize(WGPUComputePipeline pipeline) WGPU_FUNCTION_ATTRIBUTE;
 
@@ -1951,7 +1953,8 @@ typedef struct WGPUSurfaceFormatCapabilities {
  * WGPUSurfaceCapabilities.nextInChain before @ref wgpuSurfaceGetCapabilities,
  * with @ref chain.sType set to @ref WGPUSType_SurfaceCapabilitiesColorSpaces.
  * The formatCapabilities array is owned by the caller: free it with
- * @ref wgpuSurfaceCapabilitiesColorSpacesFreeMembers.
+ * @ref wgpuSurfaceCapabilitiesColorSpacesFreeMembers (the node then keeps a
+ * dangling pointer: re-initialize it before asking again).
  */
 typedef struct WGPUSurfaceCapabilitiesColorSpaces {
     WGPUChainedStruct chain;
@@ -1980,7 +1983,8 @@ typedef struct WGPUNativeRect {
 
 /**
  * Like @ref wgpuSurfacePresent, declaring the rectangles that changed since
- * the previous present: the rest may keep its previous content.
+ * the previous present: the rest may keep its previous content. No
+ * rectangle is a full present.
  */
 WGPU_EXPORT WGPUStatus wgpuSurfacePresentWithDamage(WGPUSurface surface, WGPUNativeRect const * damageRects, size_t damageRectCount) WGPU_FUNCTION_ATTRIBUTE;
 
@@ -2119,7 +2123,7 @@ typedef struct WGPUFormatCapabilities {
         /*.next=*/NULL _wgpu_COMMA \
         /*.sType=*/(WGPUSType)WGPUSType_FormatCapabilities _wgpu_COMMA \
     }) _wgpu_COMMA \
-    /*.allowedUsages=*/WGPUBufferUsage_None _wgpu_COMMA \
+    /*.allowedUsages=*/WGPUTextureUsage_None _wgpu_COMMA \
     /*.flags=*/_wgpu_ENUM_ZERO_INIT(WGPUNativeFormatFeatureFlags) _wgpu_COMMA \
 })
 
@@ -2266,10 +2270,10 @@ WGPU_EXPORT void wgpuRenderPassEncoderMultiDrawMeshTasksIndirectCount(WGPURender
 
 
 // ---------------------------------------------------------------------------
-// Ray tracing (phase 2 lot 3b): acceleration structures. wgpu 30 exposes
-// creation, building, marking and compaction — ray QUERY happens in
-// shaders (the RayQuery feature), there is no dispatch_rays pipeline.
-// Requires the experimental opt-in + RayTracing features.
+// Ray tracing: acceleration structures (creation, building, marking and
+// compaction; ray QUERY happens in shaders, with the RayQuery feature), and
+// ray-tracing pipelines with their passes. Requires the experimental
+// opt-in and the ray-tracing features.
 // ---------------------------------------------------------------------------
 
 /** Opaque bottom-level acceleration structure handle. */
@@ -2280,7 +2284,10 @@ typedef struct WGPUTlasImpl *WGPUTlas;
 /**
  * Chained in @ref WGPUBindGroupLayoutEntry: an acceleration structure
  * binding (a TLAS bound to a shader stage). Requires the experimental
- * opt-in and the RayQuery feature on the device.
+ * opt-in and the RayQuery or RayTracingPipelines feature on the device. An
+ * array of TLAS is declared with the entry's bindingArraySize (it also
+ * needs the AccelerationStructureBindingArray feature and the
+ * maxBindingArrayAccelerationStructureElementsPerShaderStage limit).
  */
 typedef struct WGPUAccelerationStructureBindingLayout {
     WGPUChainedStruct chain;
@@ -2297,13 +2304,14 @@ typedef struct WGPUAccelerationStructureBindingLayout {
 typedef struct WGPUAccelerationStructureBindingEntry {
     WGPUChainedStruct chain;
     WGPU_NULLABLE WGPUTlas tlas;
-    WGPUTlas const * tlases;
+    WGPU_NULLABLE WGPUTlas const * tlases;
     size_t tlasCount;
 } WGPUAccelerationStructureBindingEntry;
 
 /**
  * Whether the adapter can reorder ray-tracing shader invocations (better
- * ray coherence). Requires @ref WGPUNativeFeature_RayTracingInvocationReorder.
+ * ray coherence). The query needs no feature; reordering is only used with
+ * @ref WGPUNativeFeature_RayTracingInvocationReorder on the device.
  */
 typedef enum WGPURayTracingInvocationReorderMode {
     WGPURayTracingInvocationReorderMode_None = 0,
@@ -2383,7 +2391,8 @@ WGPU_EXPORT void wgpuRayTracingPassEncoderSetBindGroup(WGPURayTracingPassEncoder
 WGPU_EXPORT void wgpuRayTracingPassEncoderSetImmediates(WGPURayTracingPassEncoder encoder, uint32_t offset, void const * data, size_t size) WGPU_FUNCTION_ATTRIBUTE;
 /** Traces rays over width x height x depth dispatches of the ray-generation group. */
 WGPU_EXPORT void wgpuRayTracingPassEncoderTraceRays(WGPURayTracingPassEncoder encoder, uint32_t width, uint32_t height, uint32_t depth) WGPU_FUNCTION_ATTRIBUTE;
-/** Traces rays with the dispatch dimensions read from an indirect buffer (three uint32 at the offset). */
+/** Traces rays with the dispatch dimensions read from an indirect buffer (three uint32 at the offset).
+ * Requires the RayTracingPipelinesIndirect feature. */
 WGPU_EXPORT void wgpuRayTracingPassEncoderTraceRaysIndirect(WGPURayTracingPassEncoder encoder, WGPUBuffer indirectBuffer, uint64_t indirectOffset) WGPU_FUNCTION_ATTRIBUTE;
 WGPU_EXPORT void wgpuRayTracingPassEncoderPushDebugGroup(WGPURayTracingPassEncoder encoder, WGPUStringView groupLabel) WGPU_FUNCTION_ATTRIBUTE;
 WGPU_EXPORT void wgpuRayTracingPassEncoderPopDebugGroup(WGPURayTracingPassEncoder encoder) WGPU_FUNCTION_ATTRIBUTE;
@@ -2425,7 +2434,8 @@ typedef enum WGPUNativeAsFlags {
     WGPUNativeAsFlags_PreferFastTrace = 1 << 2,
     WGPUNativeAsFlags_PreferFastBuild = 1 << 3,
     WGPUNativeAsFlags_LowMemory = 1 << 4,
-    /** The instance transform buffer is read (TLAS builds). */
+    /** Build the BLAS with the triangle geometries' transform buffers
+     * (BLAS creation only: refused on a TLAS). */
     WGPUNativeAsFlags_UseTransform = 1 << 5,
     /** Ray-hit shaders may return a vertex position (requires the
      * RayHitVertexReturn feature). */
@@ -2590,7 +2600,7 @@ WGPU_EXPORT WGPUBool wgpuBlasReadyForCompaction(WGPUBlas blas) WGPU_FUNCTION_ATT
 static const WGPUInstanceBackend WGPUInstanceBackend_Noop = 0x0003000E;
 
 /**
- * wgpu-types' DownlevelFlags, bit for bit (26 bits): what the adapter
+ * wgpu-types' DownlevelFlags, bit for bit (28 bits): what the adapter
  * lacks compared to full WebGPU.
  */
 typedef enum WGPUNativeDownlevelFlags {
