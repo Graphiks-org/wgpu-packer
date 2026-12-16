@@ -187,13 +187,18 @@ unchanged):
   bit for bit).
 - `WGPUNativeSurfaceColorSpace_ExtendedDisplayP3` and `_PassThrough`. The
   standard chain's DisplayP3 + Extended selects the extended-range
-  Display-P3 (it used to fall back to extended sRGB).
+  Display-P3 (it used to fall back to extended sRGB). Only the Metal
+  backend advertises that space, and only for `Rgba16Float` (macOS 11+,
+  iOS 14+): elsewhere such a configuration is now refused. To keep the
+  previous result, ask for `WGPUSurfaceColorManagementExtras` with
+  `WGPUNativeSurfaceColorSpace_ExtendedSrgb`;
   `WGPUSurfaceCapabilitiesColorSpaces` (chained in
-  `WGPUSurfaceCapabilities.nextInChain`) reports the color spaces of each
-  format; free the array with
-  `wgpuSurfaceCapabilitiesColorSpacesFreeMembers`.
+  `WGPUSurfaceCapabilities.nextInChain`) tells what a surface supports,
+  format by format; free the array with
+  `wgpuSurfaceCapabilitiesColorSpacesFreeMembers` (the node then keeps a
+  dangling pointer: re-initialize it before asking again).
   `wgpuSurfacePresentWithDamage` presents, declaring the rectangles that
-  changed.
+  changed (no rectangle is a full present).
 - `WGPUNativeTextureUses_DepthRead` / `_DepthWrite` / `_StencilRead` /
   `_StencilWrite`: the depth-only and stencil-only uses, beside the
   combined ones. The texture uses are mapped by name (their numbers
@@ -205,21 +210,22 @@ unchanged):
   whether or not a `WGPUInstanceExtras` is chained.
 - Ray tracing: `WGPUAccelerationStructureBindingLayout` (chained on
   `WGPUBindGroupLayoutEntry`) and `WGPUAccelerationStructureBindingEntry`
-  (chained on `WGPUBindGroupEntry`: one TLAS, or an array) bind TLAS.
+  (chained on `WGPUBindGroupEntry`) bind one TLAS, or an array of them
+  when the layout entry's `bindingArraySize` says so.
   `wgpuDeviceCreateRayTracingPipeline` takes the ray generation, miss and
   intersection shader groups, the recursion depth and a cache: NULL on
   failure, the cause goes to the device error handler (an out-of-range
   index of the pipeline's bind group layout lookup is reported the same
   way). The ray tracing pass encoder (`wgpuCommandEncoderBeginRayTracingPass`,
-  set pipeline / bind group / immediates, `TraceRays`, `TraceRaysIndirect`,
-  debug groups, `End`) must be ended before the encoder finishes, like a
-  compute pass. A TLAS instance
-  carries its intersection shader group and its flags
-  (`WGPUNativeAsInstanceFlags`); an acceleration structure may be built
-  with `WGPUNativeAsFlags_UseTransform` or `_AllowRayHitVertexReturn`.
+  set pipeline / bind group / immediates, `TraceRays`, `TraceRaysIndirect`
+  (which needs the `RayTracingPipelinesIndirect` feature), debug groups,
+  `End`) must be ended before the encoder finishes, like a compute pass. A
+  TLAS instance carries its intersection shader group and its flags
+  (`WGPUNativeAsInstanceFlags`); a BLAS may be created with
+  `WGPUNativeAsFlags_UseTransform` or `_AllowRayHitVertexReturn`.
   `wgpuQueueCompactBlas` compacts a built BLAS (NULL on failure, reported);
   `wgpuAdapterGetRayTracingInvocationReorderMode` tells whether the adapter
-  can reorder invocations. All of it needs the experimental opt-in and the
+  can reorder invocations (the query needs no feature). All of it needs the experimental opt-in and the
   RayTracingPipelines feature on the device; creating and binding
   acceleration structures needs the ray-tracing limits too
   (`WGPUNativeLimits` fields: request the adapter's values back) and the
