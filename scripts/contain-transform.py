@@ -163,7 +163,7 @@ for name in [
         print(f"{name}.rs: wrapped={w} skipped={s}")
     total_w += w
     total_s += s
-for extra in ["ffi/src/logging.rs", "ffi/src/unimplemented.rs"]:
+for extra in ["ffi/src/logging.rs"]:
     w, s = transform(ROOT / extra)
     print(f"{extra}: wrapped={w} skipped={s}")
     total_w += w

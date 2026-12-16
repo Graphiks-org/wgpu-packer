@@ -31,7 +31,7 @@ pub unsafe extern "C" fn wgpuAdapterGetFeatures(
         || {
 
         let adapter = adapter.as_ref().expect("invalid adapter");
-        let adapter_features = adapter.context.adapter_features(adapter.id);
+        let adapter_features = adapter.inner.features();
         let features = features.as_mut().expect("invalid return pointer \"features\"");
 
         return_features(features, adapter_features);
@@ -50,7 +50,7 @@ pub unsafe extern "C" fn wgpuAdapterGetLimits(
         || {
 
         let adapter = adapter.as_ref().expect("invalid adapter");
-        let wgt_limits = adapter.context.adapter_limits(adapter.id);
+        let wgt_limits = adapter.inner.limits();
         let limits = limits.as_mut().expect("invalid return pointer \"limits\"");
         conv::write_limits_struct(wgt_limits, limits);
         // webgpu.h declares WGPUStatus (Success = 1, Error = 2): the limits and
@@ -72,10 +72,8 @@ pub unsafe extern "C" fn wgpuAdapterGetInfo(
 
         let adapter = adapter.as_ref().expect("invalid adapter");
         let info = info.expect("invalid return pointer \"info\"");
-        let context = adapter.context.as_ref();
-        let adapter_id = adapter.id;
 
-        let result = context.adapter_get_info(adapter_id);
+        let result = adapter.inner.get_info();
         conv::write_adapter_info(info, &result);
 
         native::WGPUStatus_Success
@@ -107,8 +105,8 @@ pub unsafe extern "C" fn wgpuAdapterGetCooperativeMatrixProperties(
         }
 
         let all: Vec<_> = adapter
-            .context
-            .adapter_cooperative_matrix_properties(adapter.id)
+            .inner
+            .cooperative_matrix_properties()
             .into_iter()
             .map(|props| native::WGPUCooperativeMatrixProperties {
                 nextInChain: std::ptr::null(),
@@ -150,7 +148,7 @@ pub unsafe extern "C" fn wgpuAdapterHasFeature(
         || {
 
         let adapter = adapter.as_ref().expect("invalid adapter");
-        let adapter_features = adapter.context.adapter_features(adapter.id);
+        let adapter_features = adapter.inner.features();
 
         let feature = match conv::map_feature(feature) {
             Some(feature) => feature,
@@ -188,28 +186,28 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
         native::WGPUFuture { id: 0 },
         || {
 
-        let (adapter_id, context, adapter_arc) = {
-            let adapter_ref = adapter.as_ref().expect("invalid adapter");
+        let adapter_arc = {
+            let _ = adapter.as_ref().expect("invalid adapter");
             // Strong reference kept by the device so wgpuDeviceGetAdapter can
             // hand it back; released with the device.
             Arc::increment_strong_count(adapter);
-            let adapter_arc = Arc::from_raw(adapter as *const WGPUAdapterImpl);
-            (adapter_ref.id, adapter_ref.context.clone(), adapter_arc)
+            Arc::from_raw(adapter as *const WGPUAdapterImpl)
         };
+        let wgc_instance = &adapter_arc.instance.instance;
         future::normalize_callback_mode(&mut callback_info.mode);
         future::validate_callback_mode(callback_info.mode);
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
-        let adapter_limits = context.adapter_limits(adapter_id);
+        let adapter_limits = adapter_arc.inner.limits();
         let base_limits = get_base_device_limits_from_adapter_limits(&adapter_limits);
 
         let (desc, device_lost_handler, device_lost_mode, error_callback) = match descriptor {
             Some(descriptor) => {
-                // A descriptor the packer cannot honour (the
-                // CompatibilityModeLimits chain) rejects the request without
-                // panicking: the callback still settles — with an error
-                // status and the reason — and the caller gets a valid future.
+                // A descriptor rejection settles the callback with an error
+                // status instead of a panic out of the request path (the
+                // caller's callback would stay unsettled). No descriptor is
+                // rejected today.
                 let (desc, error_callback) = match follow_chain!(
                     map_device_descriptor((descriptor, base_limits),
                     WGPUSType_DeviceExtras => native::WGPUDeviceExtras,
@@ -217,7 +215,8 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                 ) {
                     Ok(mapped) => mapped,
                     Err(message) => {
-                        let future_id = future::register(&context, callback_info.mode, Source::Cpu);
+                        let future_id =
+                            future::register(wgc_instance, callback_info.mode, Source::Cpu);
                         future::complete(
                             future_id,
                             Box::new(move || {
@@ -257,11 +256,11 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
         // Synchronous resolution on the wgc side: the future completes before the
         // return, the callback is delivered according to the mode (AllowSpontaneous → before return,
         // historical convention of this packer; GUIDE §5).
-        let future_id = future::register(&context, callback_info.mode, Source::Cpu);
+        let future_id = future::register(wgc_instance, callback_info.mode, Source::Cpu);
 
-        let result = context.adapter_request_device(adapter_id, &desc, None, None);
+        let result = adapter_arc.inner.request_device(&desc);
         match result {
-            Ok((device_id, queue_id)) => {
+            Ok((wgc_device, wgc_queue)) => {
                 let device_impl = Arc::new_cyclic(|device| {
                     let mut error_sink =
                         ErrorSinkRaw::new(device_lost_handler, device_lost_mode, device.clone());
@@ -270,12 +269,12 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                     }
                     let error_sink = Arc::new(Mutex::new(error_sink));
                     WGPUDeviceImpl {
-                        context: context.clone(),
-                        id: device_id,
+                        inner: wgc_device,
                         adapter: adapter_arc.clone(),
-                        queue: Arc::new(QueueId {
-                            context: context.clone(),
-                            id: queue_id,
+                        queue: Arc::new(WGPUQueueHandle {
+                            inner: wgc_queue,
+                            timeline_id: next_queue_timeline_id(),
+                            instance: adapter_arc.instance.clone(),
                         }),
                         error_sink: error_sink.clone(),
                         // Same weak as the sink's, kept on the object: the
@@ -286,6 +285,10 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                         device_lost: atomic::AtomicBool::new(false),
                     }
                 });
+
+                // Bridge every wgpu-core error into the packer sink immediately so
+                // wgpu-core's default panicking error handler is never reached.
+                install_error_bridge(&device_impl.inner, &device_impl.error_sink);
 
                 // Engine-side loss closure: wgpu-core invokes it when the
                 // device is destroyed (destroy detection at the next
@@ -300,9 +303,8 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                 // holds the sink (which holds the device weakly): no
                 // ownership cycle.
                 let closure_sink = device_impl.error_sink.clone();
-                context.device_set_device_lost_closure(
-                    device_id,
-                    Box::new(move |reason: wgt::DeviceLostReason, message: String| {
+                device_impl.inner.set_device_lost_closure(Box::new(
+                    move |reason: wgt::DeviceLostReason, message: String| {
                         // wgt and webgpu.h number the variants differently
                         // (0/1 vs 1/2): explicit mapping, no transmute.
                         let reason = match reason {
@@ -311,9 +313,9 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                                 native::WGPUDeviceLostReason_Destroyed
                             }
                         };
-                        closure_sink.lock().handle_device_lost(reason, message);
-                    }),
-                );
+                        ErrorSinkRaw::report_device_lost(&closure_sink, reason, message);
+                    },
+                ));
 
                 let mut device = future::OwnedHandle::new(Arc::into_raw(device_impl) as *mut WGPUDeviceImpl);
 
@@ -371,8 +373,9 @@ pub unsafe extern "C" fn wgpuAdapterGetInstance(
 }
 
 /// Texture-format capabilities of this adapter (Dawn's
-/// `wgpuAdapterGetFormatCapabilities`). The chain is unused by this packer,
-/// so only the status is meaningful; the struct is left untouched.
+/// `wgpuAdapterGetFormatCapabilities`): every `WGPUFormatCapabilities`
+/// node chained in the Dawn struct receives the format's allowed usages
+/// and feature flags.
 #[no_mangle]
 pub unsafe extern "C" fn wgpuAdapterGetFormatCapabilities(
     adapter: native::WGPUAdapter,
@@ -387,9 +390,7 @@ pub unsafe extern "C" fn wgpuAdapterGetFormatCapabilities(
         let adapter_ref = adapter.as_ref().expect("invalid adapter");
         match conv::map_texture_format(format) {
             Some(format) => {
-                let features = adapter_ref
-                    .context
-                    .adapter_get_texture_format_features(adapter_ref.id, format);
+                let features = adapter_ref.inner.get_texture_format_features(format);
                 // Fill the caller's WGPUFormatCapabilities OUT-chain when
                 // present: the Dawn struct itself carries no data field.
                 if let Some(capabilities) = _capabilities {
@@ -453,9 +454,7 @@ pub unsafe extern "C" fn wgpuAdapterGetDownlevelCapabilities(
         || {
         let adapter = adapter.as_ref().expect("invalid adapter");
         let capabilities = capabilities.as_mut().expect("invalid return pointer");
-        let caps = adapter
-            .context
-            .adapter_downlevel_capabilities(adapter.id);
+        let caps = adapter.inner.downlevel_capabilities();
         *capabilities = native::WGPUDownlevelCapabilities {
             nextInChain: std::ptr::null(),
             flags: caps.flags.bits() as native::WGPUNativeDownlevelFlags,
@@ -465,6 +464,91 @@ pub unsafe extern "C" fn wgpuAdapterGetDownlevelCapabilities(
                 wgt::ShaderModel::Sm5 => native::WGPUNativeShaderModel_Sm5,
             },
         };
+        },
+    )
+}
+
+/// Whether the adapter can reorder ray-tracing shader invocations
+/// (wgpu-types' RayTracingInvocationReorderMode).
+#[no_mangle]
+pub unsafe extern "C" fn wgpuAdapterGetRayTracingInvocationReorderMode(
+    adapter: native::WGPUAdapter,
+) -> native::WGPURayTracingInvocationReorderMode {
+    crate::ffi_utils::contain_entry(
+        "wgpuAdapterGetRayTracingInvocationReorderMode",
+        native::WGPURayTracingInvocationReorderMode_None,
+        || {
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        match adapter.inner.ray_tracing_invocation_reorder_mode() {
+            wgt::RayTracingInvocationReorderMode::None => {
+                native::WGPURayTracingInvocationReorderMode_None
+            }
+            wgt::RayTracingInvocationReorderMode::Reorder => {
+                native::WGPURayTracingInvocationReorderMode_Reorder
+            }
+        }
+        },
+    )
+}
+
+/// Whether the adapter can present to the surface.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuAdapterIsSurfaceSupported(
+    adapter: native::WGPUAdapter,
+    surface: native::WGPUSurface,
+) -> native::WGPUBool {
+    crate::ffi_utils::contain_entry("wgpuAdapterIsSurfaceSupported", 0, || {
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        let surface = surface.as_ref().expect("invalid surface");
+
+        adapter.inner.is_surface_supported(&surface.inner) as native::WGPUBool
+    })
+}
+
+/// Validates a device descriptor against the adapter, with the checks of
+/// wgpuAdapterRequestDevice, without creating a device. NULL is the default
+/// descriptor. The cause of a refusal is logged; no error handler runs.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuAdapterValidateDeviceDescriptor(
+    adapter: native::WGPUAdapter,
+    descriptor: Option<&native::WGPUDeviceDescriptor>,
+) -> native::WGPUStatus {
+    crate::ffi_utils::contain_entry(
+        "wgpuAdapterValidateDeviceDescriptor",
+        native::WGPUStatus_Error,
+        || {
+
+        let adapter = adapter.as_ref().expect("invalid adapter");
+        let base_limits = get_base_device_limits_from_adapter_limits(&adapter.inner.limits());
+        let mut desc = match descriptor {
+            // The descriptor rejection channel of the request path, here
+            // answered through the status.
+            Some(descriptor) => match follow_chain!(
+                map_device_descriptor(
+                    (descriptor, base_limits),
+                    WGPUSType_DeviceExtras => native::WGPUDeviceExtras,
+                    WGPUSType_ExperimentalFeaturesExtras => native::WGPUExperimentalFeaturesExtras
+                )
+            ) {
+                Ok((desc, _)) => desc,
+                Err(message) => {
+                    log::error!("wgpuAdapterValidateDeviceDescriptor: {message}");
+                    return native::WGPUStatus_Error;
+                }
+            },
+            None => wgt::DeviceDescriptor {
+                required_limits: base_limits,
+                ..Default::default()
+            },
+        };
+
+        match adapter.inner.validate_device_descriptor(&mut desc) {
+            Ok(()) => native::WGPUStatus_Success,
+            Err(cause) => {
+                log::error!("wgpuAdapterValidateDeviceDescriptor: {cause}");
+                native::WGPUStatus_Error
+            }
+        }
         },
     )
 }
@@ -480,10 +564,7 @@ pub unsafe extern "C" fn wgpuAdapterGetPresentationTimestamp(
         let adapter = adapter.as_ref().expect("invalid adapter");
         // wgt's PresentationTimestamp is a u128 nanosecond value whose 0
         // is the invalid sentinel.
-        adapter
-            .context
-            .adapter_get_presentation_timestamp(adapter.id)
-            .0 as u64
+        adapter.inner.get_presentation_timestamp().0 as u64
         },
     )
 }

@@ -2,10 +2,9 @@
 
 use crate::conv::{
     from_u64_bits, map_bind_group_entry,
-    map_bind_group_layout_entry, map_pipeline_layout_descriptor, map_query_set_descriptor, map_sampler_border_color_extras, map_shader_module,
+    map_bind_group_layout_entry, map_buffer_usage_flags, map_pipeline_layout_descriptor, map_query_set_descriptor, map_sampler_border_color_extras, map_shader_module,
     map_shader_runtime_checks,
 };
-use parking_lot::Mutex;
 use std::{
     borrow::Cow,
     ffi::c_void,
@@ -39,40 +38,35 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroup(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
-        let bind_group_layout_id = descriptor
-            .layout
-            .as_ref()
-            .expect("invalid bind group layout for bind group descriptor")
-            .id;
 
         let entries = make_slice(descriptor.entries, descriptor.entryCount)
             .iter()
             .map(|entry| {
                 follow_chain!(map_bind_group_entry((entry),
                     WGPUSType_BindGroupEntryExtras => native::WGPUBindGroupEntryExtras,
-                    WGPUSType_ExternalTextureBindingEntry => native::WGPUExternalTextureBindingEntry)
+                    WGPUSType_ExternalTextureBindingEntry => native::WGPUExternalTextureBindingEntry,
+                    WGPUSType_AccelerationStructureBindingEntry => native::WGPUAccelerationStructureBindingEntry)
                 )
             })
             .collect::<Vec<_>>();
 
         let desc = wgc::binding_model::BindGroupDescriptor {
             label: string_view_into_label(descriptor.label),
-            layout: bind_group_layout_id,
+            layout: descriptor
+                .layout
+                .as_ref()
+                .expect("invalid bind group layout for bind group descriptor")
+                .inner
+                .clone(),
             entries: Cow::Borrowed(&entries),
         };
-        let (bind_group_id, error) = context.device_create_bind_group(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, desc.label, "wgpuDeviceCreateBindGroup");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let bind_group = device.inner.create_bind_group(&desc);
 
         Arc::into_raw(Arc::new(WGPUBindGroupImpl {
-            context: context.clone(),
-            id: bind_group_id,
+            inner: bind_group,
         }))
         },
     )
@@ -88,10 +82,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroupLayout(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let entries = make_slice(descriptor.entries, descriptor.entryCount)
@@ -99,7 +90,8 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroupLayout(
             .map(|entry| {
                 follow_chain!(map_bind_group_layout_entry((entry),
                     WGPUSType_BindGroupLayoutEntryExtras => native::WGPUBindGroupLayoutEntryExtras,
-                    WGPUSType_ExternalTextureBindingLayout => native::WGPUExternalTextureBindingLayout)
+                    WGPUSType_ExternalTextureBindingLayout => native::WGPUExternalTextureBindingLayout,
+                    WGPUSType_AccelerationStructureBindingLayout => native::WGPUAccelerationStructureBindingLayout)
                 )
             })
             .collect::<Vec<_>>();
@@ -108,20 +100,11 @@ pub unsafe extern "C" fn wgpuDeviceCreateBindGroupLayout(
             label: string_view_into_label(descriptor.label),
             entries: Cow::Borrowed(&entries),
         };
-        let (bind_group_layout_id, error) =
-            context.device_create_bind_group_layout(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                desc.label,
-                "wgpuDeviceCreateBindGroupLayout",
-            );
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let bind_group_layout = device.inner.create_bind_group_layout(&desc);
 
         Arc::into_raw(Arc::new(WGPUBindGroupLayoutImpl {
-            context: context.clone(),
-            id: bind_group_layout_id,
+            inner: bind_group_layout,
         }))
         },
     )
@@ -137,37 +120,33 @@ pub unsafe extern "C" fn wgpuDeviceCreateBuffer(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink, queue_id) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink, device.queue.id)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let desc = wgt::BufferDescriptor {
             label: string_view_into_label(descriptor.label),
             size: descriptor.size,
-            usage: from_u64_bits(descriptor.usage).expect("invalid buffer usage"),
+            usage: map_buffer_usage_flags(descriptor.usage).expect("invalid buffer usage"),
             mapped_at_creation: descriptor.mappedAtCreation != 0,
         };
 
-        let (buffer_id, error) = context.device_create_buffer(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, desc.label, "wgpuDeviceCreateBuffer");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let buffer = device.inner.create_buffer(&desc);
 
         Arc::into_raw(Arc::new(WGPUBufferImpl {
-            context: context.clone(),
-            id: buffer_id,
-            error_sink: error_sink.clone(),
+            inner: buffer,
+            instance: device.adapter.instance.clone(),
             data: BufferData {
                 usage: descriptor.usage,
                 size: descriptor.size,
-                queue: queue_id,
-                map_state: Arc::new(Mutex::new(if descriptor.mappedAtCreation != 0 {
-                    native::WGPUBufferMapState_Mapped
-                } else {
-                    native::WGPUBufferMapState_Unmapped
-                })),
+                queue_timeline_id: device.queue.timeline_id,
+                map_state: Arc::new(parking_lot::Mutex::new(
+                    if descriptor.mappedAtCreation != 0 {
+                        native::WGPUBufferMapState_Mapped
+                    } else {
+                        native::WGPUBufferMapState_Unmapped
+                    },
+                )),
             },
         }))
         },
@@ -184,30 +163,19 @@ pub unsafe extern "C" fn wgpuDeviceCreateCommandEncoder(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let desc = match descriptor {
             Some(descriptor) => wgt::CommandEncoderDescriptor {
                 label: string_view_into_label(descriptor.label),
             },
             None => wgt::CommandEncoderDescriptor::default(),
         };
-        let (command_encoder_id, error) = context.device_create_command_encoder(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                desc.label,
-                "wgpuDeviceCreateCommandEncoder",
-            );
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let command_encoder = device.inner.create_command_encoder(&desc);
 
         Arc::into_raw(Arc::new(WGPUCommandEncoderImpl {
-            context: context.clone(),
-            id: command_encoder_id,
-            error_sink: error_sink.clone(),
+            inner: command_encoder,
+            error_sink: device.error_sink.clone(),
             open: atomic::AtomicBool::new(true),
         }))
         },
@@ -231,17 +199,18 @@ fn zero_init_from_chain(chain: *const native::WGPUChainedStruct) -> bool {
 }
 unsafe fn map_compute_pipeline_descriptor(
     descriptor: &native::WGPUComputePipelineDescriptor,
-) -> wgc::pipeline::ComputePipelineDescriptor {
+) -> wgc::pipeline::ComputePipelineDescriptor<'static> {
     wgc::pipeline::ComputePipelineDescriptor {
         label: string_view_into_label(descriptor.label),
-        layout: descriptor.layout.as_ref().map(|v| v.id),
+        layout: descriptor.layout.as_ref().map(|v| v.inner.clone()),
         stage: wgc::pipeline::ProgrammableStageDescriptor {
             module: descriptor
                 .compute
                 .module
                 .as_ref()
                 .expect("invalid compute shader module for compute pipeline descriptor")
-                .id
+                .inner
+                .clone()
                 .expect("invalid compute shader module for compute pipeline descriptor"),
             entry_point: string_view_into_label(descriptor.compute.entryPoint),
             constants: make_slice(
@@ -265,7 +234,15 @@ unsafe fn map_compute_pipeline_descriptor(
             native::WGPUSType_ComputePipelineDescriptorExtras,
         )
         .and_then(|extras| unsafe { extras.cache.as_ref() })
-        .map(|cache| cache.id),
+        .map(|cache| cache.inner.clone()),
+    }
+}
+
+/// A shader-translation failure inside wgpu-core is worth a report upstream.
+fn log_pipeline_translation_error(cause: &wgc::pipeline::CreatePipelineError) {
+    if let wgc::pipeline::CreatePipelineError::Internal { stage, message } = cause {
+        log::error!("Shader translation error for stage {stage:?}: {message}");
+        log::error!("Please report it to https://github.com/gfx-rs/wgpu");
     }
 }
 
@@ -279,37 +256,16 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipeline(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let desc = map_compute_pipeline_descriptor(descriptor);
 
-        let (compute_pipeline_id, error) =
-            context.device_create_compute_pipeline(device_id, &desc, None);
-        if let Some(cause) = error {
-            if let wgc::pipeline::CreateComputePipelineError::Internal(ref error) = cause {
-                log::warn!(
-                    "Shader translation error for stage {:?}: {}",
-                    wgt::ShaderStages::COMPUTE,
-                    error
-                );
-                log::warn!("Please report it to https://github.com/gfx-rs/wgpu");
-            }
-            handle_error(
-                error_sink,
-                cause,
-                desc.label,
-                "wgpuDeviceCreateComputePipeline",
-            );
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let compute_pipeline = device.inner.create_compute_pipeline(desc);
 
         Arc::into_raw(Arc::new(WGPUComputePipelineImpl {
-            context: context.clone(),
-            id: compute_pipeline_id,
-            error_sink: error_sink.clone(),
+            inner: compute_pipeline,
         }))
         },
     )
@@ -326,33 +282,31 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipelineAsync(
         native::WGPUFuture { id: 0 },
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
         crate::future::normalize_callback_mode(&mut callback_info.mode);
         crate::future::validate_callback_mode(callback_info.mode);
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
-        // wgc 30 has no async creation: mapping and creation are synchronous
+        // wgpu-core has no async creation: mapping and creation are synchronous
         // (the C chains do not outlive the call), the future completes before
         // the return — the callback is delivered according to the mode (AllowSpontaneous →
         // before return, same convention as requestDevice; GUIDE §5).
-        let future_id =
-            crate::future::register(context, callback_info.mode, crate::future::Source::Cpu);
+        let future_id = crate::future::register(
+            &device.adapter.instance.instance,
+            callback_info.mode,
+            crate::future::Source::Cpu,
+        );
 
         let desc = map_compute_pipeline_descriptor(descriptor);
-        let (compute_pipeline_id, error) =
-            context.device_create_compute_pipeline(device_id, &desc, None);
-        match error {
-            None => {
+        let label = desc.label.clone();
+        let result = device.inner.create_compute_pipeline_or_error(desc);
+        match result {
+            Ok(compute_pipeline) => {
                 let mut pipeline = crate::future::OwnedHandle::new(Arc::into_raw(Arc::new(
                     WGPUComputePipelineImpl {
-                        context: context.clone(),
-                        id: compute_pipeline_id,
-                        error_sink: error_sink.clone(),
+                        inner: compute_pipeline,
                     },
                 )) as *mut WGPUComputePipelineImpl);
                 crate::future::complete(
@@ -368,11 +322,12 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipelineAsync(
                     }),
                 );
             }
-            Some(cause) => {
+            Err(cause) => {
+                log_pipeline_translation_error(&cause);
                 let (status, message) = route_async_pipeline_error(
-                    error_sink,
+                    &device.error_sink,
                     cause,
-                    desc.label,
+                    label,
                     "wgpuDeviceCreateComputePipelineAsync",
                 );
                 crate::future::complete(
@@ -405,26 +360,15 @@ pub unsafe extern "C" fn wgpuDeviceCreatePipelineLayout(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let desc = map_pipeline_layout_descriptor(descriptor);
-        let (pipeline_layout_id, error) = context.device_create_pipeline_layout(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                desc.label,
-                "wgpuDeviceCreatePipelineLayout",
-            );
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let pipeline_layout = device.inner.create_pipeline_layout(&desc);
 
         Arc::into_raw(Arc::new(WGPUPipelineLayoutImpl {
-            context: context.clone(),
-            id: pipeline_layout_id,
+            inner: pipeline_layout,
         }))
         },
     )
@@ -440,10 +384,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateQuerySet(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid query set descriptor");
 
         let desc = follow_chain!(
@@ -452,14 +393,11 @@ pub unsafe extern "C" fn wgpuDeviceCreateQuerySet(
                 WGPUSType_QuerySetDescriptorExtras => native::WGPUQuerySetDescriptorExtras)
         );
 
-        let (query_set_id, error) = context.device_create_query_set(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, desc.label, "wgpuDeviceCreateQuerySet");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let query_set = device.inner.create_query_set(&desc);
 
         Arc::into_raw(Arc::new(WGPUQuerySetImpl {
-            context: context.clone(),
-            id: query_set_id,
+            inner: query_set,
             data: QuerySetData {
                 query_type: descriptor.type_,
                 query_count: descriptor.count,
@@ -479,10 +417,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderBundleEncoder(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let desc = wgc::command::RenderBundleEncoderDescriptor {
@@ -507,27 +442,22 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderBundleEncoder(
             .and_then(|extras| std::num::NonZeroU32::new(extras.multiview)),
         };
 
-        // device=None: device-dependent validation is deferred to finish()
-        // (wgc 30 behavior preserved). Descriptor validation still runs here, and
-        // its errors go to the device sink like every other wgpuDeviceCreate*:
-        // the C contract returns a handle, it does not abort.
-        let encoder = match wgc::command::RenderBundleEncoder::new(&desc, None, device_id) {
-            Ok(encoder) => Some(Box::into_raw(Box::new(encoder))),
-            Err(cause) => {
-                handle_error(
-                    error_sink,
-                    cause,
-                    desc.label,
-                    "wgpuDeviceCreateRenderBundleEncoder",
-                );
-                None
-            }
-        };
+        // wgpu-core routes the descriptor error to the device error bridge and
+        // hands back a placeholder encoder. The placeholder is not exposed: a
+        // failed creation leaves the handle empty (as before the port), so
+        // Finish returns NULL instead of raising a second "already ended"
+        // error on the placeholder. The C contract returns a handle, it does
+        // not abort.
+        let (encoder, failed) =
+            observe_engine_call(|| device.inner.create_render_bundle_encoder(&desc));
+        let live = failed || !device.inner.is_valid();
 
         Arc::into_raw(Arc::new(WGPURenderBundleEncoderImpl {
-            context: context.clone(),
-            encoder: Box::into_raw(Box::new(encoder)),
-            error_sink: error_sink.clone(),
+            encoder: Box::into_raw(Box::new(if live {
+                None
+            } else {
+                Some(Box::into_raw(encoder))
+            })),
         }))
         },
     )
@@ -537,18 +467,19 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderBundleEncoder(
 /// synchronous and async variants (cf. map_compute_pipeline_descriptor).
 unsafe fn map_render_pipeline_descriptor(
     descriptor: &native::WGPURenderPipelineDescriptor,
-) -> wgc::pipeline::RenderPipelineDescriptor {
-    wgc::pipeline::RenderPipelineDescriptor {
+) -> wgc::pipeline::ResolvedGeneralRenderPipelineDescriptor<'static> {
+    wgc::pipeline::GeneralRenderPipelineDescriptor {
         label: string_view_into_label(descriptor.label),
-        layout: descriptor.layout.as_ref().map(|v| v.id),
-        vertex: wgc::pipeline::VertexState {
+        layout: descriptor.layout.as_ref().map(|v| v.inner.clone()),
+        vertex: wgc::pipeline::RenderPipelineVertexProcessor::Vertex(wgc::pipeline::VertexState {
             stage: wgc::pipeline::ProgrammableStageDescriptor {
                 module: descriptor
                     .vertex
                     .module
                     .as_ref()
                     .expect("invalid vertex shader module for vertex state")
-                    .id
+                    .inner
+                    .clone()
                     .expect("invalid vertex shader module for vertex state"),
                 entry_point: string_view_into_label(descriptor.vertex.entryPoint),
                 constants: make_slice(descriptor.vertex.constants, descriptor.vertex.constantCount)
@@ -569,7 +500,7 @@ unsafe fn map_render_pipeline_descriptor(
                     .map(|buffer| {
                         // webgpu.h: stepMode Undefined + no attribute = "hole"
                         // in the buffer array (equivalent of null on the
-                        // JS side, wgc 30: Option<VertexBufferLayout>).
+                        // JS side, wgpu-core: Option<VertexBufferLayout>).
                         if buffer.stepMode == native::WGPUVertexStepMode_Undefined
                             && buffer.attributeCount == 0
                         {
@@ -602,7 +533,7 @@ unsafe fn map_render_pipeline_descriptor(
                     })
                     .collect(),
             ),
-        },
+        }),
         primitive: {
             follow_chain!(map_primitive_state((descriptor.primitive), WGPUSType_PrimitiveStateExtras => native::WGPUPrimitiveStateExtras))
         },
@@ -659,7 +590,8 @@ unsafe fn map_render_pipeline_descriptor(
                         .module
                         .as_ref()
                         .expect("invalid fragment shader module for fragment state")
-                        .id
+                        .inner
+                        .clone()
                         .expect("invalid fragment shader module for fragment state"),
                     entry_point: string_view_into_label(fragment.entryPoint),
                     constants: make_slice(fragment.constants, fragment.constantCount)
@@ -709,7 +641,7 @@ unsafe fn map_render_pipeline_descriptor(
             native::WGPUSType_RenderPipelineDescriptorExtras,
         )
         .and_then(|extras| unsafe { extras.cache.as_ref() })
-        .map(|cache| cache.id),
+        .map(|cache| cache.inner.clone()),
     }
 }
 
@@ -723,32 +655,16 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let desc = map_render_pipeline_descriptor(descriptor);
 
-        let (render_pipeline_id, error) = context.device_create_render_pipeline(device_id, &desc, None);
-        if let Some(cause) = error {
-            if let wgc::pipeline::CreateRenderPipelineError::Internal { stage, ref error } = cause {
-                log::error!("Shader translation error for stage {:?}: {}", stage, error);
-                log::error!("Please report it to https://github.com/gfx-rs/wgpu");
-            }
-            handle_error(
-                error_sink,
-                cause,
-                desc.label,
-                "wgpuDeviceCreateRenderPipeline",
-            );
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let render_pipeline = device.inner.create_render_pipeline(desc);
 
         Arc::into_raw(Arc::new(WGPURenderPipelineImpl {
-            context: context.clone(),
-            id: render_pipeline_id,
-            error_sink: error_sink.clone(),
+            inner: render_pipeline,
         }))
         },
     )
@@ -765,29 +681,28 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipelineAsync(
         native::WGPUFuture { id: 0 },
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
         crate::future::normalize_callback_mode(&mut callback_info.mode);
         crate::future::validate_callback_mode(callback_info.mode);
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
-        // wgc 30 has no async creation (cf. wgpuDeviceCreateComputePipelineAsync).
-        let future_id =
-            crate::future::register(context, callback_info.mode, crate::future::Source::Cpu);
+        // wgpu-core has no async creation (cf. wgpuDeviceCreateComputePipelineAsync).
+        let future_id = crate::future::register(
+            &device.adapter.instance.instance,
+            callback_info.mode,
+            crate::future::Source::Cpu,
+        );
 
         let desc = map_render_pipeline_descriptor(descriptor);
-        let (render_pipeline_id, error) = context.device_create_render_pipeline(device_id, &desc, None);
-        match error {
-            None => {
+        let label = desc.label.clone();
+        let result = device.inner.create_render_pipeline_or_error(desc);
+        match result {
+            Ok(render_pipeline) => {
                 let mut pipeline = crate::future::OwnedHandle::new(Arc::into_raw(Arc::new(
                     WGPURenderPipelineImpl {
-                        context: context.clone(),
-                        id: render_pipeline_id,
-                        error_sink: error_sink.clone(),
+                        inner: render_pipeline,
                     },
                 )) as *mut WGPURenderPipelineImpl);
                 crate::future::complete(
@@ -803,11 +718,12 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipelineAsync(
                     }),
                 );
             }
-            Some(cause) => {
+            Err(cause) => {
+                log_pipeline_translation_error(&cause);
                 let (status, message) = route_async_pipeline_error(
-                    error_sink,
+                    &device.error_sink,
                     cause,
-                    desc.label,
+                    label,
                     "wgpuDeviceCreateRenderPipelineAsync",
                 );
                 crate::future::complete(
@@ -840,10 +756,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateSampler(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
 
         let desc = match descriptor {
             Some(descriptor) => wgc::resource::SamplerDescriptor {
@@ -890,14 +803,11 @@ pub unsafe extern "C" fn wgpuDeviceCreateSampler(
             },
         };
 
-        let (sampler_id, error) = context.device_create_sampler(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, desc.label, "wgpuDeviceCreateSampler");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let sampler = device.inner.create_sampler(&desc);
 
         Arc::into_raw(Arc::new(WGPUSamplerImpl {
-            context: context.clone(),
-            id: sampler_id,
+            inner: sampler,
         }))
         },
     )
@@ -930,10 +840,11 @@ pub unsafe extern "C" fn wgpuDeviceCreatePipelineCache(
             data,
             fallback: descriptor.map(|d| d.fallback != 0).unwrap_or(false),
         };
-        match device.context.device_create_pipeline_cache(device.id, &desc, None) {
-            (id, None) => Arc::into_raw(Arc::new(crate::objects::WGPUPipelineCacheImpl {
-                context: device.context.clone(),
-                id,
+        // wgpu-core returns the error instead of routing it: the packer keeps
+        // the C contract of the nullable return.
+        match device.inner.create_pipeline_cache(&desc) {
+            (cache, None) => Arc::into_raw(Arc::new(crate::objects::WGPUPipelineCacheImpl {
+                inner: cache,
             })),
             (_, Some(cause)) => {
                 handle_error(
@@ -962,7 +873,7 @@ pub unsafe extern "C" fn wgpuPipelineCacheGetData(
 
         let cache = pipeline_cache.as_ref().expect("invalid pipeline cache");
         // Two-call protocol: a NULL buffer returns the needed size.
-        let Some(data) = cache.context.pipeline_cache_get_data(cache.id) else {
+        let Some(data) = cache.inner.get_data() else {
             return 0;
         };
         let copied = data.len().min(buffer_size);
@@ -1000,10 +911,7 @@ unsafe fn create_shader_module_impl(
     runtime_checks: wgt::ShaderRuntimeChecks,
     fn_ident: &'static str,
 ) -> native::WGPUShaderModule {
-    let (device_id, context, error_sink) = {
-        let device = device.as_ref().expect("invalid device");
-        (device.id, &device.context, &device.error_sink)
-    };
+    let device = device.as_ref().expect("invalid device");
     let descriptor = descriptor.expect("invalid descriptor");
 
     let desc_label = string_view_into_label(descriptor.label);
@@ -1016,12 +924,13 @@ unsafe fn create_shader_module_impl(
     ) {
         Ok(source) => source,
         Err(cause) => {
-            handle_error(error_sink, cause, desc_label, fn_ident);
+            handle_error(&device.error_sink, cause, desc_label, fn_ident);
 
+            // No wgpu object to hold: an empty module whose compilation
+            // info reports nothing.
             return Arc::into_raw(Arc::new(WGPUShaderModuleImpl {
-                context: context.clone(),
-                id: None,
-                messages: Vec::new(),
+                inner: None,
+                instance: device.adapter.instance.clone(),
             }));
         }
     };
@@ -1031,67 +940,15 @@ unsafe fn create_shader_module_impl(
         runtime_checks,
     };
 
-    let (shader_module_id, error) =
-        context.device_create_shader_module(device_id, &desc, source, None);
-    // webgpu.h: the diagnostics of a module are what
-    // wgpuShaderModuleGetCompilationInfo reports. wgpu-core hands them out
-    // once, at creation, so they are kept on the module.
-    let messages = match &error {
-        Some(cause) => compilation_messages(cause),
-        None => Vec::new(),
-    };
-    if let Some(cause) = error {
-        handle_error(error_sink, cause, desc.label, fn_ident);
-    }
+    // wgpu-core keeps the creation diagnostics on the module: they are what
+    // wgpuShaderModuleGetCompilationInfo reports. Validation errors are routed
+    // by wgpu-core to the device error bridge.
+    let shader_module = device.inner.create_shader_module(&desc, source);
 
     Arc::into_raw(Arc::new(WGPUShaderModuleImpl {
-        context: context.clone(),
-        id: Some(shader_module_id),
-        messages,
+        inner: Some(shader_module),
+        instance: device.adapter.instance.clone(),
     }))
-}
-
-/// Turns a wgpu-core shader creation error into the diagnostics webgpu.h
-/// reports. naga carries the source and the labels, so line and column come
-/// from the span; a variant without spans yields one message at 0:0.
-fn compilation_messages(
-    cause: &wgc::pipeline::CreateShaderModuleError,
-) -> Vec<crate::objects::CompilationMessage> {
-    use wgc::pipeline::CreateShaderModuleError as E;
-
-    let error_type = native::WGPUCompilationMessageType_Error;
-    let simple = |text: String| {
-        vec![crate::objects::CompilationMessage {
-            message: text,
-            message_type: error_type,
-            line_num: 0,
-            line_pos: 0,
-            offset: 0,
-            length: 0,
-        }]
-    };
-
-    match cause {
-        E::Parsing(shader_error) => {
-            let source = &shader_error.source;
-            shader_error
-                .inner
-                .labels()
-                .map(|(span, label)| {
-                    let location = span.location(source);
-                    crate::objects::CompilationMessage {
-                        message: label.to_string(),
-                        message_type: error_type,
-                        line_num: location.line_number as u64,
-                        line_pos: location.line_position as u64,
-                        offset: location.offset as u64,
-                        length: location.length as u64,
-                    }
-                })
-                .collect()
-        }
-        other => simple(other.to_string()),
-    }
 }
 
 #[no_mangle]
@@ -1156,51 +1013,27 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
-        let desc = wgt::TextureDescriptor {
-            label: string_view_into_label(descriptor.label),
-            size: conv::map_extent3d(&descriptor.size),
-            mip_level_count: descriptor.mipLevelCount,
-            sample_count: descriptor.sampleCount,
-            dimension: conv::map_texture_dimension(descriptor.dimension)
-                .unwrap_or(wgt::TextureDimension::D2),
-            format: conv::map_texture_format(descriptor.format)
-                .expect("invalid texture format for texture descriptor"),
-            usage: from_u64_bits(descriptor.usage)
-                .expect("invalid texture usage for texture descriptor"),
-            view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
-                .iter()
-                .map(|v| {
-                    conv::map_texture_format(*v).expect("invalid view format for texture descriptor")
-                })
-                .collect(),
-        };
+        let desc = conv::map_texture_descriptor(descriptor);
 
-        // webgpu.h: the binding view dimension arrives chained
-        // (WGPUSType_TextureBindingViewDimension). wgc 30 does not resolve this
-        // concept (gfx-rs/wgpu#7428) — resolved packer-side (conv::resolve_...).
+        // Packer-side resolution (explicit value, else the derivation rule):
+        // what wgpuTextureGetTextureBindingViewDimension reports when
+        // wgpu-core kept none.
         let texture_binding_view_dimension = conv::resolve_texture_binding_view_dimension(
             descriptor.dimension,
             descriptor.sampleCount,
             descriptor.size.depthOrArrayLayers,
-            chained_texture_binding_view_dimension(descriptor),
+            conv::chained_texture_binding_view_dimension(descriptor),
         );
 
-        let (texture_id, error) = context.device_create_texture(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, desc.label, "wgpuDeviceCreateTexture");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let texture = device.inner.create_texture(&desc);
 
         Arc::into_raw(Arc::new(WGPUTextureImpl {
-            context: context.clone(),
-            id: texture_id,
-            error_sink: error_sink.clone(),
-            surface_id: None,
+            inner: texture,
+            surface: None,
             has_surface_presented: Arc::default(),
             data: TextureData {
                 usage: descriptor.usage,
@@ -1216,25 +1049,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
     )
 }
 
-/// Reads WGPUTextureBindingViewDimension in the texture descriptor
-/// chain (None if absent).
-unsafe fn chained_texture_binding_view_dimension(
-    descriptor: &native::WGPUTextureDescriptor,
-) -> Option<native::WGPUTextureViewDimension> {
-    let mut next = descriptor.nextInChain;
-    while let Some(chain) = unsafe { next.as_ref() } {
-        if chain.sType == native::WGPUSType_TextureBindingViewDimension {
-            let extra = unsafe {
-                &*(chain as *const native::WGPUChainedStruct
-                    as *const native::WGPUTextureBindingViewDimension)
-            };
-            return Some(extra.textureBindingViewDimension);
-        }
-        next = chain.next;
-    }
-    None
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn wgpuDeviceDestroy(device: native::WGPUDevice) {
     crate::ffi_utils::contain_entry(
@@ -1243,7 +1057,7 @@ pub unsafe extern "C" fn wgpuDeviceDestroy(device: native::WGPUDevice) {
         || {
 
         let device = device.as_ref().expect("invalid device");
-        device.context.device_destroy(device.id);
+        device.inner.destroy();
 
         // Loss already reported (repeated destroy on a lost device):
         // nothing left to track.
@@ -1252,11 +1066,11 @@ pub unsafe extern "C" fn wgpuDeviceDestroy(device: native::WGPUDevice) {
         }
 
         // Track the destroyed handle for the instance-level progression:
-        // wgpu-core only clears the valid flag and leaves the device in its
-        // hub — the registered DeviceLostClosure fires at the next maintain.
-        // The registry (instance-side, weak entries) makes that delivery a
-        // shim contract at ProcessEvents/WaitAny instead of a detail of
-        // wgc's poll-all iteration; the entry dies with the sink's
+        // wgpu-core only clears the valid flag and leaves the device
+        // alive — the registered DeviceLostClosure fires at the next
+        // maintain. The registry (instance-side, weak entries) makes that
+        // delivery a shim contract at ProcessEvents/WaitAny instead of a
+        // detail of wgc's poll-all iteration; the entry dies with the sink's
         // once-only delivery or with the handle itself. The entry holds the
         // device weakly: a consumer that Releases right after the destroy
         // (the documented pattern) is never touched — wgc's own final
@@ -1283,7 +1097,7 @@ pub unsafe extern "C" fn wgpuDeviceGetFeatures(
         || {
 
         let device = device.as_ref().expect("invalid device");
-        let device_features = device.context.device_features(device.id);
+        let device_features = *device.inner.features();
         let features = features.as_mut().expect("invalid return pointer \"features\"");
 
         return_features(features, device_features);
@@ -1300,28 +1114,26 @@ pub unsafe extern "C" fn wgpuDeviceStartGraphicsDebuggerCapture(
         false,
         || {
 
-        let (device_id, context) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context)
-        };
+        let device = device.as_ref().expect("invalid device");
 
-        // wgpu-core's `device_start_graphics_debugger_capture` returns nothing: it
+        // wgpu-core's `start_graphics_debugger_capture` returns nothing: it
         // discards the backend's `bool` (wgpu-hal reports whether the capture
         // actually started). The C API promises that bool, so the call goes
-        // straight to wgpu-hal through `device_as_hal`, the only way to report a
-        // real answer.
+        // straight to wgpu-hal through the device's hal guard, the only way
+        // to report a real answer.
         #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
         {
             use hal::Device as _;
-            let hal_device = context.device_as_hal::<hal::api::Metal>(device_id);
+            let hal_device =
+                unsafe { device.inner.clone().as_hal::<hal::api::Metal>() };
             if let Some(hal_device) = hal_device {
                 return unsafe { hal_device.start_graphics_debugger_capture() };
             }
-            return false;
+            false
         }
         #[cfg(not(all(any(target_os = "ios", target_os = "macos"), feature = "metal")))]
         {
-            context.device_start_graphics_debugger_capture(device_id);
+            unsafe { device.inner.start_graphics_debugger_capture() };
             // No backend exposes a start result here: report that the capture did
             // not start rather than claiming it did.
             false
@@ -1337,12 +1149,8 @@ pub unsafe extern "C" fn wgpuDeviceStopGraphicsDebuggerCapture(device: native::W
         (),
         || {
 
-        let (device_id, context) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context)
-        };
-
-        context.device_stop_graphics_debugger_capture(device_id)
+        let device = device.as_ref().expect("invalid device");
+        unsafe { device.inner.stop_graphics_debugger_capture() };
         },
     )
 }
@@ -1358,7 +1166,7 @@ pub unsafe extern "C" fn wgpuDeviceGetLimits(
         || {
 
         let device = device.as_ref().expect("invalid device");
-        let wgt_limits = device.context.device_limits(device.id);
+        let wgt_limits = device.inner.limits().clone();
         let limits = limits.as_mut().expect("invalid return pointer \"limits\"");
         conv::write_limits_struct(wgt_limits, limits);
         // webgpu.h declares WGPUStatus (Success = 1, Error = 2): the limits and
@@ -1400,7 +1208,7 @@ pub unsafe extern "C" fn wgpuDeviceGetAdapterInfo(
         let device = device.as_ref().expect("invalid device");
         let info = info.expect("invalid return pointer \"info\"");
 
-        let result = device.context.device_adapter_info(device.id);
+        let result = device.inner.adapter_info();
         conv::write_adapter_info(info, &result);
 
         native::WGPUStatus_Success
@@ -1429,8 +1237,11 @@ pub unsafe extern "C" fn wgpuDeviceGetLostFuture(device: native::WGPUDevice) -> 
         let future_id = match *lost {
             Some(id) => id,
             None => {
-                let id =
-                    crate::future::register(&device.context, mode, crate::future::Source::Cpu);
+                let id = crate::future::register(
+                    &device.adapter.instance.instance,
+                    mode,
+                    crate::future::Source::Cpu,
+                );
                 *lost = Some(id);
                 if device.device_lost.load(atomic::Ordering::SeqCst) {
                     crate::future::complete(id, Box::new(|| ()));
@@ -1451,14 +1262,14 @@ pub unsafe extern "C" fn wgpuDeviceGetQueue(device: native::WGPUDevice) -> nativ
         std::ptr::null(),
         || {
 
-        let (queue, error_sink) = {
+        let queue = {
             let device = device.as_ref().expect("invalid device");
-            (&device.queue, &device.error_sink)
+            (device.queue.clone(), device.error_sink.clone())
         };
 
         Arc::into_raw(Arc::new(WGPUQueueImpl {
-            queue: queue.clone(),
-            error_sink: error_sink.clone(),
+            queue: queue.0,
+            error_sink: queue.1,
         }))
         },
     )
@@ -1474,7 +1285,8 @@ pub unsafe extern "C" fn wgpuDeviceGetNativeMetalDevice(device: native::WGPUDevi
         #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
         {
             let device = device.as_ref().expect("invalid device");
-            let hal_device = device.context.device_as_hal::<hal::api::Metal>(device.id);
+            let hal_device =
+                unsafe { device.inner.clone().as_hal::<hal::api::Metal>() };
             if let Some(hal_device) = hal_device {
                 return &**hal_device.raw_device() as *const _ as *mut c_void;
             }
@@ -1499,11 +1311,8 @@ pub unsafe extern "C" fn wgpuDeviceHasFeature(
         0,
         || {
 
-        let (device_id, context) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context)
-        };
-        let device_features = context.device_features(device_id);
+        let device = device.as_ref().expect("invalid device");
+        let device_features = device.inner.features();
 
         let feature = match conv::map_feature(feature) {
             Some(feature) => feature,
@@ -1533,8 +1342,11 @@ pub unsafe extern "C" fn wgpuDevicePopErrorScope(
 
         // Synchronous resolution (the scope is popped now): the future
         // completes before the return, delivery according to the mode.
-        let future_id =
-            crate::future::register(&device.context, callback_info.mode, crate::future::Source::Cpu);
+        let future_id = crate::future::register(
+            &device.adapter.instance.instance,
+            callback_info.mode,
+            crate::future::Source::Cpu,
+        );
 
         let (typ, message) = {
             let mut error_sink = device.error_sink.lock();
@@ -1561,8 +1373,9 @@ pub unsafe extern "C" fn wgpuDevicePopErrorScope(
                     let typ = match error {
                         crate::Error::OutOfMemory { .. } => native::WGPUErrorType_OutOfMemory,
                         crate::Error::Validation { .. } => native::WGPUErrorType_Validation,
-                        // We handle device lost error early in ErrorSinkRaw::handle_error
-                        // so we should never get device lost error here.
+                        crate::Error::Internal { .. } => native::WGPUErrorType_Internal,
+                        // Device loss is never stored in a scope: the sink
+                        // reports it through the loss callback.
                         crate::Error::DeviceLost { .. } => unreachable!(),
                     };
                     (typ, Some(error.to_string()))
@@ -1610,6 +1423,7 @@ pub unsafe extern "C" fn wgpuDevicePushErrorScope(
             filter: match filter {
                 native::WGPUErrorFilter_Validation => ErrorFilter::Validation,
                 native::WGPUErrorFilter_OutOfMemory => ErrorFilter::OutOfMemory,
+                native::WGPUErrorFilter_Internal => ErrorFilter::Internal,
                 _ => panic!("invalid error filter"),
             },
         });
@@ -1662,10 +1476,7 @@ pub unsafe extern "C" fn wgpuDevicePoll(
         false,
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
 
         let maintain = match wait {
             true => match submission_index {
@@ -1678,7 +1489,7 @@ pub unsafe extern "C" fn wgpuDevicePoll(
             false => wgt::PollType::Poll,
         };
 
-        match context.device_poll(device_id, maintain) {
+        match device.inner.poll(maintain) {
             Ok(wgt::PollStatus::QueueEmpty) => true,
             Ok(_) => false,
             // A poll error (device loss in particular) is a legitimate
@@ -1686,7 +1497,7 @@ pub unsafe extern "C" fn wgpuDevicePoll(
             // lost future there — never fatal. We cannot assert that the queue
             // is empty: we return false.
             Err(cause) => {
-                handle_error(error_sink, cause, None, "wgpuDevicePoll");
+                handle_error(&device.error_sink, cause, None, "wgpuDevicePoll");
                 false
             }
         }
@@ -1710,10 +1521,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModuleSpirV(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let source = Cow::Borrowed(make_slice(
@@ -1729,25 +1537,13 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModuleSpirV(
             ..Default::default()
         };
 
-        let (shader_module_id, error) =
-            context.device_create_shader_module_passthrough(device_id, &desc, None);
-        let messages = match &error {
-            Some(cause) => compilation_messages(cause),
-            None => Vec::new(),
-        };
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                desc_label,
-                "wgpuDeviceCreateShaderModuleSpirV",
-            );
-        }
+        // wgpu-core keeps the creation diagnostics on the module and routes
+        // validation errors to the device error bridge.
+        let shader_module = device.inner.create_shader_module_passthrough(&desc);
 
         Arc::into_raw(Arc::new(WGPUShaderModuleImpl {
-            context: context.clone(),
-            id: Some(shader_module_id),
-            messages,
+            inner: Some(shader_module),
+            instance: device.adapter.instance.clone(),
         }))
         },
     )
@@ -1762,10 +1558,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModulePassthrough(
         "wgpuDeviceCreateShaderModulePassthrough",
         std::ptr::null(),
         || {
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor =
             descriptor.expect("invalid descriptor for wgpuDeviceCreateShaderModulePassthrough");
         let label = string_view_into_label(descriptor.label);
@@ -1822,37 +1615,34 @@ pub unsafe extern "C" fn wgpuDeviceCreateShaderModulePassthrough(
             return std::ptr::null();
         }
 
-        let (id, error) =
-            context.device_create_shader_module_passthrough(device_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(
-                error_sink,
-                cause,
-                desc.label,
-                "wgpuDeviceCreateShaderModulePassthrough",
-            );
+        // wgpu-core routes the creation error itself: the Observe guard keeps
+        // the C contract of the nullable return.
+        let (shader_module, failed) = observe_engine_call(|| {
+            unsafe { device.inner.create_shader_module_passthrough(&desc) }
+        });
+        if failed || !device.inner.is_valid() {
             return std::ptr::null();
         }
         Arc::into_raw(Arc::new(WGPUShaderModuleImpl {
-            context: context.clone(),
-            id: Some(id),
-            messages: Vec::new(),
+            inner: Some(shader_module),
+            instance: device.adapter.instance.clone(),
         }))
         },
     )
 }
 
-/// Maps a WGPUComputeState (task/mesh stage of a mesh pipeline) to wgc's
-/// ProgrammableStageDescriptor.
-unsafe fn map_compute_state(
+/// Maps a WGPUComputeState (a stage of a mesh or ray-tracing pipeline) to
+/// wgc's ProgrammableStageDescriptor.
+pub(crate) unsafe fn map_compute_state(
     state: &native::WGPUComputeState,
-) -> wgc::pipeline::ProgrammableStageDescriptor {
+) -> wgc::pipeline::ProgrammableStageDescriptor<'static> {
     wgc::pipeline::ProgrammableStageDescriptor {
         module: state
             .module
             .as_ref()
             .expect("invalid shader module for stage")
-            .id
+            .inner
+            .clone()
             .expect("invalid shader module for stage"),
         entry_point: string_view_into_label(state.entryPoint),
         constants: make_slice(state.constants, state.constantCount)
@@ -1870,21 +1660,23 @@ unsafe fn map_compute_state(
 
 unsafe fn map_mesh_pipeline_descriptor(
     descriptor: &native::WGPUMeshPipelineDescriptor,
-) -> wgc::pipeline::MeshPipelineDescriptor {
-    wgc::pipeline::MeshPipelineDescriptor {
+) -> wgc::pipeline::ResolvedGeneralRenderPipelineDescriptor<'static> {
+    wgc::pipeline::GeneralRenderPipelineDescriptor {
         label: string_view_into_label(descriptor.label),
-        layout: descriptor.layout.as_ref().map(|v| v.id),
-        task: descriptor.task.as_ref().map(|task| wgc::pipeline::TaskState {
-            stage: map_compute_state(task),
-        }),
-        mesh: wgc::pipeline::MeshState {
-            stage: map_compute_state(
-                descriptor
-                    .mesh
-                    .as_ref()
-                    .expect("invalid mesh stage for mesh pipeline descriptor"),
-            ),
-        },
+        layout: descriptor.layout.as_ref().map(|v| v.inner.clone()),
+        vertex: wgc::pipeline::RenderPipelineVertexProcessor::Mesh(
+            descriptor.task.as_ref().map(|task| wgc::pipeline::TaskState {
+                stage: map_compute_state(task),
+            }),
+            wgc::pipeline::MeshState {
+                stage: map_compute_state(
+                    descriptor
+                        .mesh
+                        .as_ref()
+                        .expect("invalid mesh stage for mesh pipeline descriptor"),
+                ),
+            },
+        ),
         primitive: {
             follow_chain!(map_primitive_state((descriptor.primitive), WGPUSType_PrimitiveStateExtras => native::WGPUPrimitiveStateExtras))
         },
@@ -1941,7 +1733,8 @@ unsafe fn map_mesh_pipeline_descriptor(
                         .module
                         .as_ref()
                         .expect("invalid fragment shader module for fragment state")
-                        .id
+                        .inner
+                        .clone()
                         .expect("invalid fragment shader module for fragment state"),
                     entry_point: string_view_into_label(fragment.entryPoint),
                     constants: make_slice(fragment.constants, fragment.constantCount)
@@ -1976,11 +1769,11 @@ unsafe fn map_mesh_pipeline_descriptor(
                         .collect(),
                 ),
             }),
-        multiview: std::num::NonZeroU32::new(descriptor.multiview),
+        multiview_mask: std::num::NonZeroU32::new(descriptor.multiview),
         cache: descriptor
             .cache
             .as_ref()
-            .map(|cache| cache.id),
+            .map(|cache| cache.inner.clone()),
     }
 }
 
@@ -1994,29 +1787,28 @@ pub unsafe extern "C" fn wgpuDeviceCreateMeshPipeline(
         std::ptr::null(),
         || {
 
-        let (device_id, context, error_sink) = {
-            let device = device.as_ref().expect("invalid device");
-            (device.id, &device.context, &device.error_sink)
-        };
+        let device = device.as_ref().expect("invalid device");
         let descriptor = descriptor.expect("invalid descriptor");
 
         let desc = map_mesh_pipeline_descriptor(descriptor);
 
-        let (pipeline_id, error) = context.device_create_mesh_pipeline(device_id, &desc, None);
-        if let Some(cause) = error {
-            if let wgc::pipeline::CreateRenderPipelineError::Internal { stage, ref error } = cause {
-                log::error!("Shader translation error for stage {:?}: {}", stage, error);
-                log::error!("Please report it to https://github.com/gfx-rs/wgpu");
+        // The error-returning variant keeps the C contract of the nullable
+        // return; the error reaches the consumer through the device sink.
+        match device.inner.create_render_pipeline_or_error(desc.clone()) {
+            Ok(pipeline) => Arc::into_raw(Arc::new(WGPURenderPipelineImpl {
+                inner: pipeline,
+            })),
+            Err(cause) => {
+                log_pipeline_translation_error(&cause);
+                handle_error(
+                    &device.error_sink,
+                    cause,
+                    desc.label,
+                    "wgpuDeviceCreateMeshPipeline",
+                );
+                std::ptr::null()
             }
-            handle_error(error_sink, cause, desc.label, "wgpuDeviceCreateMeshPipeline");
-            return std::ptr::null();
         }
-
-        Arc::into_raw(Arc::new(WGPURenderPipelineImpl {
-            context: context.clone(),
-            id: pipeline_id,
-            error_sink: error_sink.clone(),
-        }))
         },
     )
 }
@@ -2029,7 +1821,7 @@ pub unsafe extern "C" fn wgpuDeviceGetInternalCounters(
     crate::ffi_utils::contain_entry("wgpuDeviceGetInternalCounters", (), || {
         let device = device.as_ref().expect("invalid device");
         let counters = counters.as_mut().expect("invalid return pointer");
-        let internal = device.context.device_get_internal_counters(device.id);
+        let internal = device.inner.get_internal_counters();
         macro_rules! read {
             ($field:ident) => {
                 internal.hal.$field.read() as i64
@@ -2054,6 +1846,7 @@ pub unsafe extern "C" fn wgpuDeviceGetInternalCounters(
             TextureMemory: read!(texture_memory),
             AccelerationStructureMemory: read!(acceleration_structure_memory),
             MemoryAllocations: read!(memory_allocations),
+            IndirectCommandBufferMemory: read!(indirect_command_buffer_memory),
         };
     })
 }
@@ -2069,7 +1862,7 @@ pub unsafe extern "C" fn wgpuDeviceGetAllocatorReport(
         || {
         let device = device.as_ref().expect("invalid device");
         let report = report.as_mut().expect("invalid return pointer");
-        match device.context.device_generate_allocator_report(device.id) {
+        match device.inner.generate_allocator_report() {
             Some(allocation) => {
                 *report = native::WGPUAllocatorReport {
                     nextInChain: std::ptr::null(),
@@ -2091,6 +1884,54 @@ pub unsafe extern "C" fn wgpuDeviceGetAllocatorReport(
                     blockCount: 0,
                 };
                 native::WGPUStatus_Success
+            }
+        }
+        },
+    )
+}
+
+/// Whether the adapter of the device can present to the surface.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuDeviceIsSurfaceSupported(
+    device: native::WGPUDevice,
+    surface: native::WGPUSurface,
+) -> native::WGPUBool {
+    crate::ffi_utils::contain_entry("wgpuDeviceIsSurfaceSupported", 0, || {
+        let device = device.as_ref().expect("invalid device");
+        let surface = surface.as_ref().expect("invalid surface");
+
+        device
+            .adapter
+            .inner
+            .is_surface_supported(&surface.inner) as native::WGPUBool
+    })
+}
+
+/// Validates a texture descriptor against the device, with the checks of
+/// wgpuDeviceCreateTexture, without creating the texture. The cause of a
+/// refusal is logged; no error handler runs.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuDeviceValidateTextureDescriptor(
+    device: native::WGPUDevice,
+    descriptor: Option<&native::WGPUTextureDescriptor>,
+) -> native::WGPUStatus {
+    crate::ffi_utils::contain_entry(
+        "wgpuDeviceValidateTextureDescriptor",
+        native::WGPUStatus_Error,
+        || {
+
+        let device = device.as_ref().expect("invalid device");
+        let Some(descriptor) = descriptor else {
+            log::error!("wgpuDeviceValidateTextureDescriptor: no descriptor");
+            return native::WGPUStatus_Error;
+        };
+
+        let desc = conv::map_texture_descriptor(descriptor);
+        match device.inner.validate_texture_descriptor(&desc) {
+            Ok(()) => native::WGPUStatus_Success,
+            Err(cause) => {
+                log::error!("wgpuDeviceValidateTextureDescriptor: {cause}");
+                native::WGPUStatus_Error
             }
         }
         },

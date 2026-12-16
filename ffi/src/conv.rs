@@ -197,7 +197,8 @@ map_enum!(
     Sint32x2: Sint32x2,
     Sint32x3: Sint32x3,
     Sint32x4: Sint32x4,
-    Unorm10_10_10_2: Unorm10_10_10_2
+    Unorm10_10_10_2: Unorm10_10_10_2,
+    Snorm10_10_10_2: Snorm10_10_10_2
 );
 
 #[cfg(feature = "glsl")]
@@ -348,6 +349,9 @@ pub fn map_instance_flags(flags: native::WGPUInstanceFlag) -> wgt::InstanceFlags
     if (flags & native::WGPUInstanceFlag_StrictWebGPUCompliance) != 0 {
         result.insert(wgt::InstanceFlags::STRICT_WEBGPU_COMPLIANCE);
     }
+    if (flags & native::WGPUInstanceFlag_DebugPrintf) != 0 {
+        result.insert(wgt::InstanceFlags::DEBUG_PRINTF);
+    }
 
     // Convenience helpers
     if (flags & native::WGPUInstanceFlag_Default) != 0 {
@@ -375,13 +379,6 @@ map_enum!(
     AutoFinish
 );
 
-/// The compatibility-profile per-stage storage limits the engine cannot
-/// honour: wgpu-types has no matching `Limits` fields, so chaining this
-/// struct would silently drop every value. The chain is rejected with the
-/// request's error status instead (see `map_device_descriptor`).
-const COMPATIBILITY_MODE_LIMITS_STYPE: native::WGPUSType =
-    native::WGPUSType_CompatibilityModeLimits;
-
 /// Maps the DX12 shader-model cap. `WGPUDxcMaxShaderModel_Force32` and any
 /// value above V6_9 leave the choice to wgpu (the default token).
 fn map_dxc_max_shader_model(value: native::WGPUDxcMaxShaderModel) -> wgt::ForceShaderModelToken {
@@ -403,10 +400,42 @@ fn map_dxc_max_shader_model(value: native::WGPUDxcMaxShaderModel) -> wgt::ForceS
     unsafe { wgt::ForceShaderModelToken::with_shader_model(model) }
 }
 
+/// webgpu.h WGPUVulkanSwapchainKind (wgpu-types' VulkanSwapchainKind). An
+/// unknown value keeps the native swapchain.
+fn map_vulkan_swapchain_kind(value: native::WGPUVulkanSwapchainKind) -> wgt::VulkanSwapchainKind {
+    match value {
+        native::WGPUVulkanSwapchainKind_DxgiFromHwnd => wgt::VulkanSwapchainKind::DxgiFromHwnd,
+        native::WGPUVulkanSwapchainKind_DxgiFromVisual => wgt::VulkanSwapchainKind::DxgiFromVisual,
+        _ => wgt::VulkanSwapchainKind::default(),
+    }
+}
+
+/// A chained WGPUDx12AgilitySdk (wgpu-types' Dx12AgilitySDK); NULL is none.
+/// An unknown load-failure behaviour keeps the fallback.
+unsafe fn map_dx12_agility_sdk(
+    sdk: *const native::WGPUDx12AgilitySdk,
+) -> Option<wgt::Dx12AgilitySDK> {
+    unsafe { sdk.as_ref() }.map(|sdk| wgt::Dx12AgilitySDK {
+        sdk_version: sdk.sdkVersion,
+        sdk_path: unsafe { string_view_into_str(sdk.sdkPath) }
+            .unwrap_or_default()
+            .to_string(),
+        on_load_failure: match sdk.onLoadFailure {
+            native::WGPUDx12AgilitySdkLoadFailure_Error => wgt::Dx12AgilitySDKLoadFailure::Error,
+            _ => wgt::Dx12AgilitySDKLoadFailure::default(),
+        },
+    })
+}
+
+/// Maps a `WGPUInstanceDescriptor` and its chains. The Vulkan and DX12
+/// backend option chains are read whether or not a `WGPUInstanceExtras` is
+/// chained.
 #[inline]
 pub unsafe fn map_instance_descriptor(
     _base: &native::WGPUInstanceDescriptor,
     extras: Option<&native::WGPUInstanceExtras>,
+    vulkan_options: Option<&native::WGPUVulkanBackendOptionsExtras>,
+    dx12_options: Option<&native::WGPUDx12BackendOptionsExtras>,
 ) -> wgt::InstanceDescriptor {
     // The WithEnv flag applies to the WHOLE descriptor (backends, power
     // preference, DX12 options...) through wgt's with_env, not just to the
@@ -415,7 +444,7 @@ pub unsafe fn map_instance_descriptor(
         .map(|extras| (extras.flags & native::WGPUInstanceFlag_WithEnv) != 0)
         .unwrap_or(false);
 
-    if let Some(extras) = extras {
+    let mut descriptor = if let Some(extras) = extras {
         let dx12_shader_compiler = match extras.dx12ShaderCompiler {
             native::WGPUDx12Compiler_Fxc => wgt::Dx12Compiler::Fxc,
             native::WGPUDx12Compiler_Dxc => match string_view_into_str(extras.dxcPath) {
@@ -452,6 +481,7 @@ pub unsafe fn map_instance_descriptor(
                     force_shader_model: map_dxc_max_shader_model(extras.dxcMaxShaderModel),
                     ..Default::default()
                 },
+                vulkan: Default::default(),
                 noop: Default::default(),
             },
             flags: map_instance_flags(extras.flags),
@@ -461,13 +491,25 @@ pub unsafe fn map_instance_descriptor(
             },
             display,
         };
-        if apply_env {
-            descriptor.with_env()
-        } else {
-            descriptor
-        }
+        descriptor
     } else {
         wgt::InstanceDescriptor::new_without_display_handle()
+    };
+
+    if let Some(vulkan) = vulkan_options {
+        descriptor.backend_options.vulkan = wgt::VulkanBackendOptions {
+            swapchain_kind: map_vulkan_swapchain_kind(vulkan.swapchainKind),
+            agility_sdk: unsafe { map_dx12_agility_sdk(vulkan.agilitySdk) },
+        };
+    }
+    if let Some(dx12) = dx12_options {
+        descriptor.backend_options.dx12.agility_sdk = unsafe { map_dx12_agility_sdk(dx12.agilitySdk) };
+    }
+
+    if apply_env {
+        descriptor.with_env()
+    } else {
+        descriptor
     }
 }
 
@@ -528,6 +570,9 @@ fn trace_from_extras(extras: Option<&native::WGPUDeviceExtras>) -> wgt::Trace {
     }
 }
 
+/// Maps a `WGPUDeviceDescriptor`. `Err` is the rejection channel of the
+/// device request path: the callback is settled with an error status
+/// instead of a panic. No descriptor is rejected today.
 #[inline]
 pub(crate) unsafe fn map_device_descriptor<'a>(
     des: &native::WGPUDeviceDescriptor,
@@ -535,30 +580,6 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
     extras: Option<&native::WGPUDeviceExtras>,
     experimental_extras: Option<&native::WGPUExperimentalFeaturesExtras>,
 ) -> Result<(wgt::DeviceDescriptor<wgc::Label<'a>>, Option<UncapturedErrorCallback>), String> {
-    // wgpu-types has no compatibility-profile limit fields, so a caller that
-    // chains WGPUCompatibilityModeLimits would believe the per-stage storage
-    // limits are enforced when they would be silently dropped. The engine
-    // cannot honour the chain, so the request is rejected with an error
-    // result instead of ignoring it — and instead of panicking: a contained
-    // panic on the request path would leave the caller's callback unsettled.
-    if let Some(compat) = unsafe { des.requiredLimits.as_ref() }.and_then(|limits| unsafe {
-        crate::utils::chain_entry::<native::WGPUCompatibilityModeLimits>(
-            limits.nextInChain,
-            COMPATIBILITY_MODE_LIMITS_STYPE,
-        )
-    }) {
-        return Err(format!(
-            "WGPUCompatibilityModeLimits is not supported by this packer: \
-             maxStorageBuffersInVertexStage={}, maxStorageTexturesInVertexStage={}, \
-             maxStorageBuffersInFragmentStage={}, maxStorageTexturesInFragmentStage={} \
-             cannot be enforced and would be silently ignored. Drop the chain from \
-             WGPULimits.nextInChain and request the supported limits instead.",
-            compat.maxStorageBuffersInVertexStage,
-            compat.maxStorageTexturesInVertexStage,
-            compat.maxStorageBuffersInFragmentStage,
-            compat.maxStorageTexturesInFragmentStage,
-        ));
-    }
     Ok((
         wgt::DeviceDescriptor {
             label: string_view_into_label(des.label),
@@ -567,12 +588,11 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 des.requiredFeatureCount,
             )),
             required_limits: match unsafe { des.requiredLimits.as_ref() } {
-                // The CompatibilityModeLimits chain was rejected above; what
-                // remains here maps through follow_chain (NativeLimits only).
                 Some(required_limits) => unsafe {
                     follow_chain!(
                         map_required_limits((required_limits, base_limits),
-                        WGPUSType_NativeLimits => native::WGPUNativeLimits)
+                        WGPUSType_NativeLimits => native::WGPUNativeLimits,
+                        WGPUSType_CompatibilityModeLimits => native::WGPUCompatibilityModeLimits)
                     )
                 },
                 None => base_limits,
@@ -609,6 +629,9 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 },
                 _ => wgt::ExperimentalFeatures::disabled(),
             },
+            default_queue: wgt::QueueDescriptor {
+                label: string_view_into_label(des.defaultQueue.label),
+            },
         },
         match des.uncapturedErrorCallbackInfo.callback {
             None => None,
@@ -631,7 +654,8 @@ pub unsafe fn map_pipeline_layout_descriptor<'a>(
                 layout
                     .as_ref()
                     .expect("invalid bind group layout for pipeline layout descriptor")
-                    .id,
+                    .inner
+                    .clone(),
             )
         })
         .collect::<Vec<_>>();
@@ -682,38 +706,66 @@ pub fn write_limits_struct(wgt_limits: wgt::Limits, limits: &mut native::WGPULim
     limits.maxComputeWorkgroupsPerDimension = wgt_limits.max_compute_workgroups_per_dimension;
     limits.maxImmediateSize = wgt_limits.max_immediate_size;
 
-    if let Some(native::WGPUChainedStruct {
-        sType: native::WGPUSType_NativeLimits,
-        ..
-    }) = unsafe { limits.nextInChain.as_ref() }
-    {
-        unsafe {
-            let native_limits = std::mem::transmute::<
-                *mut native::WGPUChainedStruct,
-                *mut native::WGPUNativeLimits,
-            >(limits.nextInChain);
-            (*native_limits).maxNonSamplerBindings = wgt_limits.max_non_sampler_bindings;
-            (*native_limits).maxBindingArrayElementsPerShaderStage =
-                wgt_limits.max_binding_array_elements_per_shader_stage;
-            (*native_limits).maxBindingArraySamplerElementsPerShaderStage =
-                wgt_limits.max_binding_array_sampler_elements_per_shader_stage;
-            (*native_limits).maxMultiviewViewCount = wgt_limits.max_multiview_view_count;
-            (*native_limits).maxTaskWorkgroupTotalCount = wgt_limits.max_task_workgroup_total_count;
-            (*native_limits).maxTaskWorkgroupsPerDimension = wgt_limits.max_task_workgroups_per_dimension;
-            (*native_limits).maxMeshWorkgroupTotalCount = wgt_limits.max_mesh_workgroup_total_count;
-            (*native_limits).maxMeshWorkgroupsPerDimension = wgt_limits.max_mesh_workgroups_per_dimension;
-            (*native_limits).maxTaskInvocationsPerWorkgroup = wgt_limits.max_task_invocations_per_workgroup;
-            (*native_limits).maxTaskInvocationsPerDimension = wgt_limits.max_task_invocations_per_dimension;
-            (*native_limits).maxMeshInvocationsPerWorkgroup = wgt_limits.max_mesh_invocations_per_workgroup;
-            (*native_limits).maxMeshInvocationsPerDimension = wgt_limits.max_mesh_invocations_per_dimension;
-            (*native_limits).maxTaskPayloadSize = wgt_limits.max_task_payload_size;
-            (*native_limits).maxMeshOutputVertices = wgt_limits.max_mesh_output_vertices;
-            (*native_limits).maxMeshOutputPrimitives = wgt_limits.max_mesh_output_primitives;
-            (*native_limits).maxMeshOutputLayers = wgt_limits.max_mesh_output_layers;
-            (*native_limits).maxMeshMultiviewViewCount = wgt_limits.max_mesh_multiview_view_count;
-
+    let mut chain = limits.nextInChain;
+    while let Some(link) = unsafe { chain.as_ref() } {
+        match link.sType {
+            native::WGPUSType_NativeLimits => unsafe {
+                let native_limits = chain as *mut native::WGPUNativeLimits;
+                (*native_limits).maxNonSamplerBindings = wgt_limits.max_non_sampler_bindings;
+                (*native_limits).maxBindingArrayElementsPerShaderStage =
+                    wgt_limits.max_binding_array_elements_per_shader_stage;
+                (*native_limits).maxBindingArraySamplerElementsPerShaderStage =
+                    wgt_limits.max_binding_array_sampler_elements_per_shader_stage;
+                (*native_limits).maxMultiviewViewCount = wgt_limits.max_multiview_view_count;
+                (*native_limits).maxTaskWorkgroupTotalCount =
+                    wgt_limits.max_task_workgroup_total_count;
+                (*native_limits).maxTaskWorkgroupsPerDimension =
+                    wgt_limits.max_task_workgroups_per_dimension;
+                (*native_limits).maxMeshWorkgroupTotalCount =
+                    wgt_limits.max_mesh_workgroup_total_count;
+                (*native_limits).maxMeshWorkgroupsPerDimension =
+                    wgt_limits.max_mesh_workgroups_per_dimension;
+                (*native_limits).maxTaskInvocationsPerWorkgroup =
+                    wgt_limits.max_task_invocations_per_workgroup;
+                (*native_limits).maxTaskInvocationsPerDimension =
+                    wgt_limits.max_task_invocations_per_dimension;
+                (*native_limits).maxMeshInvocationsPerWorkgroup =
+                    wgt_limits.max_mesh_invocations_per_workgroup;
+                (*native_limits).maxMeshInvocationsPerDimension =
+                    wgt_limits.max_mesh_invocations_per_dimension;
+                (*native_limits).maxTaskPayloadSize = wgt_limits.max_task_payload_size;
+                (*native_limits).maxMeshOutputVertices = wgt_limits.max_mesh_output_vertices;
+                (*native_limits).maxMeshOutputPrimitives = wgt_limits.max_mesh_output_primitives;
+                (*native_limits).maxMeshOutputLayers = wgt_limits.max_mesh_output_layers;
+                (*native_limits).maxMeshMultiviewViewCount =
+                    wgt_limits.max_mesh_multiview_view_count;
+                (*native_limits).maxBlasPrimitiveCount = wgt_limits.max_blas_primitive_count;
+                (*native_limits).maxBlasGeometryCount = wgt_limits.max_blas_geometry_count;
+                (*native_limits).maxTlasInstanceCount = wgt_limits.max_tlas_instance_count;
+                (*native_limits).maxAccelerationStructuresPerShaderStage =
+                    wgt_limits.max_acceleration_structures_per_shader_stage;
+                (*native_limits).maxBuffersAndAccelerationStructuresPerShaderStage =
+                    wgt_limits.max_buffers_and_acceleration_structures_per_shader_stage;
+                (*native_limits).maxRayDispatchCount = wgt_limits.max_ray_dispatch_count;
+                (*native_limits).maxRayRecursionDepth = wgt_limits.max_ray_recursion_depth;
+                (*native_limits).maxBindingArrayAccelerationStructureElementsPerShaderStage =
+                    wgt_limits.max_binding_array_acceleration_structure_elements_per_shader_stage;
+            },
+            native::WGPUSType_CompatibilityModeLimits => unsafe {
+                let compat = chain as *mut native::WGPUCompatibilityModeLimits;
+                (*compat).maxStorageBuffersInVertexStage =
+                    wgt_limits.max_storage_buffers_in_vertex_stage;
+                (*compat).maxStorageTexturesInVertexStage =
+                    wgt_limits.max_storage_textures_in_vertex_stage;
+                (*compat).maxStorageBuffersInFragmentStage =
+                    wgt_limits.max_storage_buffers_in_fragment_stage;
+                (*compat).maxStorageTexturesInFragmentStage =
+                    wgt_limits.max_storage_textures_in_fragment_stage;
+            },
+            _ => {}
         }
-    };
+        chain = link.next;
+    }
 }
 
 #[inline]
@@ -721,6 +773,7 @@ pub fn map_required_limits(
     limits: &native::WGPULimits,
     base_limits: wgt::Limits,
     extras: Option<&native::WGPUNativeLimits>,
+    compat: Option<&native::WGPUCompatibilityModeLimits>,
 ) -> wgt::Limits {
     let mut wgt_limits = base_limits;
     if limits.maxTextureDimension1D != native::WGPU_LIMIT_U32_UNDEFINED {
@@ -833,22 +886,97 @@ pub fn map_required_limits(
             wgt_limits.max_binding_array_sampler_elements_per_shader_stage =
                 limits.maxBindingArraySamplerElementsPerShaderStage;
         }
+        // Every limit is read on its own: a chain that sets one must leave
+        // the others at their base value.
         if limits.maxMultiviewViewCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_multiview_view_count = limits.maxMultiviewViewCount;
+        }
+        if limits.maxTaskWorkgroupTotalCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_workgroup_total_count = limits.maxTaskWorkgroupTotalCount;
+        }
+        if limits.maxTaskWorkgroupsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_workgroups_per_dimension = limits.maxTaskWorkgroupsPerDimension;
+        }
+        if limits.maxMeshWorkgroupTotalCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_workgroup_total_count = limits.maxMeshWorkgroupTotalCount;
+        }
+        if limits.maxMeshWorkgroupsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_workgroups_per_dimension = limits.maxMeshWorkgroupsPerDimension;
+        }
+        if limits.maxTaskInvocationsPerWorkgroup != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_invocations_per_workgroup = limits.maxTaskInvocationsPerWorkgroup;
+        }
+        if limits.maxTaskInvocationsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_invocations_per_dimension = limits.maxTaskInvocationsPerDimension;
+        }
+        if limits.maxMeshInvocationsPerWorkgroup != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_invocations_per_workgroup = limits.maxMeshInvocationsPerWorkgroup;
+        }
+        if limits.maxMeshInvocationsPerDimension != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_invocations_per_dimension = limits.maxMeshInvocationsPerDimension;
+        }
+        if limits.maxTaskPayloadSize != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_task_payload_size = limits.maxTaskPayloadSize;
+        }
+        if limits.maxMeshOutputVertices != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_output_vertices = limits.maxMeshOutputVertices;
+        }
+        if limits.maxMeshOutputPrimitives != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_output_primitives = limits.maxMeshOutputPrimitives;
+        }
+        if limits.maxMeshOutputLayers != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_output_layers = limits.maxMeshOutputLayers;
+        }
+        if limits.maxMeshMultiviewViewCount != native::WGPU_LIMIT_U32_UNDEFINED {
             wgt_limits.max_mesh_multiview_view_count = limits.maxMeshMultiviewViewCount;
-
+        }
+        if limits.maxBlasPrimitiveCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_blas_primitive_count = limits.maxBlasPrimitiveCount;
+        }
+        if limits.maxBlasGeometryCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_blas_geometry_count = limits.maxBlasGeometryCount;
+        }
+        if limits.maxTlasInstanceCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_tlas_instance_count = limits.maxTlasInstanceCount;
+        }
+        if limits.maxAccelerationStructuresPerShaderStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_acceleration_structures_per_shader_stage =
+                limits.maxAccelerationStructuresPerShaderStage;
+        }
+        if limits.maxBuffersAndAccelerationStructuresPerShaderStage
+            != native::WGPU_LIMIT_U32_UNDEFINED
+        {
+            wgt_limits.max_buffers_and_acceleration_structures_per_shader_stage =
+                limits.maxBuffersAndAccelerationStructuresPerShaderStage;
+        }
+        if limits.maxRayDispatchCount != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_ray_dispatch_count = limits.maxRayDispatchCount;
+        }
+        if limits.maxRayRecursionDepth != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_ray_recursion_depth = limits.maxRayRecursionDepth;
+        }
+        if limits.maxBindingArrayAccelerationStructureElementsPerShaderStage
+            != native::WGPU_LIMIT_U32_UNDEFINED
+        {
+            wgt_limits.max_binding_array_acceleration_structure_elements_per_shader_stage =
+                limits.maxBindingArrayAccelerationStructureElementsPerShaderStage;
+        }
+    }
+    if let Some(compat) = compat {
+        if compat.maxStorageBuffersInVertexStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_buffers_in_vertex_stage = compat.maxStorageBuffersInVertexStage;
+        }
+        if compat.maxStorageTexturesInVertexStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_textures_in_vertex_stage =
+                compat.maxStorageTexturesInVertexStage;
+        }
+        if compat.maxStorageBuffersInFragmentStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_buffers_in_fragment_stage =
+                compat.maxStorageBuffersInFragmentStage;
+        }
+        if compat.maxStorageTexturesInFragmentStage != native::WGPU_LIMIT_U32_UNDEFINED {
+            wgt_limits.max_storage_textures_in_fragment_stage =
+                compat.maxStorageTexturesInFragmentStage;
         }
     }
     wgt_limits
@@ -926,13 +1054,14 @@ pub unsafe fn map_shader_module<'a>(
 #[inline]
 pub unsafe fn map_image_copy_texture(
     native: &native::WGPUTexelCopyTextureInfo,
-) -> wgc::command::TexelCopyTextureInfo {
+) -> wgt::TexelCopyTextureInfo<std::sync::Arc<wgc::resource::Texture>> {
     wgt::TexelCopyTextureInfo {
         texture: native
             .texture
             .as_ref()
             .expect("invalid texture for image copy texture")
-            .id,
+            .inner
+            .clone(),
         mip_level: native.mipLevel,
         origin: map_origin3d(&native.origin),
         aspect: map_texture_aspect_native(native.aspect).unwrap_or(wgt::TextureAspect::All),
@@ -942,13 +1071,14 @@ pub unsafe fn map_image_copy_texture(
 #[inline]
 pub unsafe fn map_image_copy_buffer(
     native: &native::WGPUTexelCopyBufferInfo,
-) -> wgc::command::TexelCopyBufferInfo {
+) -> wgt::TexelCopyBufferInfo<std::sync::Arc<wgc::resource::Buffer>> {
     wgt::TexelCopyBufferInfo {
         buffer: native
             .buffer
             .as_ref()
             .expect("invalid buffer for image copy buffer")
-            .id,
+            .inner
+            .clone(),
         layout: map_texture_data_layout(&native.layout),
     }
 }
@@ -1018,6 +1148,55 @@ pub fn map_texture_view_dimension(
         native::WGPUTextureViewDimension_3D => Some(wgt::TextureViewDimension::D3),
         native::WGPUTextureDimension_Undefined => None,
         _ => panic!("Unknown texture view dimension"),
+    }
+}
+
+#[inline]
+pub fn to_native_texture_view_dimension(
+    value: wgt::TextureViewDimension,
+) -> native::WGPUTextureViewDimension {
+    match value {
+        wgt::TextureViewDimension::D1 => native::WGPUTextureViewDimension_1D,
+        wgt::TextureViewDimension::D2 => native::WGPUTextureViewDimension_2D,
+        wgt::TextureViewDimension::D2Array => native::WGPUTextureViewDimension_2DArray,
+        wgt::TextureViewDimension::Cube => native::WGPUTextureViewDimension_Cube,
+        wgt::TextureViewDimension::CubeArray => native::WGPUTextureViewDimension_CubeArray,
+        wgt::TextureViewDimension::D3 => native::WGPUTextureViewDimension_3D,
+    }
+}
+
+/// Maps one component of a webgpu.h `WGPUTextureComponentSwizzle`.
+/// `Undefined` means no value was passed: the channel keeps its own
+/// component (`r` takes R, `g` takes G, ...), so the header's
+/// zero-initialized struct is the identity swizzle.
+fn map_component_swizzle(
+    value: native::WGPUComponentSwizzle,
+    channel: wgt::ComponentSwizzle,
+) -> wgt::ComponentSwizzle {
+    match value {
+        native::WGPUComponentSwizzle_Undefined => channel,
+        native::WGPUComponentSwizzle_Zero => wgt::ComponentSwizzle::Zero,
+        native::WGPUComponentSwizzle_One => wgt::ComponentSwizzle::One,
+        native::WGPUComponentSwizzle_R => wgt::ComponentSwizzle::R,
+        native::WGPUComponentSwizzle_G => wgt::ComponentSwizzle::G,
+        native::WGPUComponentSwizzle_B => wgt::ComponentSwizzle::B,
+        native::WGPUComponentSwizzle_A => wgt::ComponentSwizzle::A,
+        _ => panic!("Unknown component swizzle"),
+    }
+}
+
+/// Maps the swizzle carried by the chained
+/// `WGPUTextureComponentSwizzleDescriptor`. A non-identity result needs the
+/// `TextureComponentSwizzle` feature: wgpu-core validates that itself.
+#[inline]
+pub fn map_texture_component_swizzle(
+    swizzle: &native::WGPUTextureComponentSwizzle,
+) -> wgt::TextureComponentSwizzle {
+    wgt::TextureComponentSwizzle {
+        r: map_component_swizzle(swizzle.r, wgt::ComponentSwizzle::R),
+        g: map_component_swizzle(swizzle.g, wgt::ComponentSwizzle::G),
+        b: map_component_swizzle(swizzle.b, wgt::ComponentSwizzle::B),
+        a: map_component_swizzle(swizzle.a, wgt::ComponentSwizzle::A),
     }
 }
 
@@ -1285,53 +1464,15 @@ pub fn map_stencil_face_state(
     }
 }
 
-#[inline]
-pub fn map_storage_report(report: &wgc::registry::RegistryReport) -> native::WGPURegistryReport {
-    native::WGPURegistryReport {
-        numAllocated: report.num_allocated,
-        numKeptFromUser: report.num_kept_from_user,
-        numReleasedFromUser: report.num_released_from_user,
-        elementSize: report.element_size,
-    }
-}
-
-#[inline]
-pub fn map_hub_report(report: &wgc::hub::HubReport) -> native::WGPUHubReport {
-    native::WGPUHubReport {
-        adapters: map_storage_report(&report.adapters),
-        devices: map_storage_report(&report.devices),
-        queues: map_storage_report(&report.queues),
-        pipelineLayouts: map_storage_report(&report.pipeline_layouts),
-        shaderModules: map_storage_report(&report.shader_modules),
-        bindGroupLayouts: map_storage_report(&report.bind_group_layouts),
-        bindGroups: map_storage_report(&report.bind_groups),
-        commandBuffers: map_storage_report(&report.command_buffers),
-        renderBundles: map_storage_report(&report.render_bundles),
-        renderPipelines: map_storage_report(&report.render_pipelines),
-        computePipelines: map_storage_report(&report.compute_pipelines),
-        pipelineCaches: map_storage_report(&report.pipeline_caches),
-        querySets: map_storage_report(&report.query_sets),
-        buffers: map_storage_report(&report.buffers),
-        textures: map_storage_report(&report.textures),
-        textureViews: map_storage_report(&report.texture_views),
-        samplers: map_storage_report(&report.samplers),
-    }
-}
-
-#[inline]
-pub fn write_global_report(
-    native_report: &mut native::WGPUGlobalReport,
-    report: &wgc::global::GlobalReport,
-) {
-    native_report.surfaces = map_storage_report(&report.surfaces);
-    native_report.hub = map_hub_report(&report.hub);
-}
-
 /// Resolves the binding view dimension of a texture (webgpu.h
-/// WGPUTextureBindingViewDimension): explicit value if chained and defined,
-/// otherwise derived from the dimension type (1D / 3D / multisample -> 2D;
-/// 2D -> 2DArray beyond one layer). wgc 30 does not have this concept
-/// (gfx-rs/wgpu#7428) — resolved packer-side, shared by device and surface.
+/// WGPUTextureBindingViewDimension) packer-side: explicit value if chained
+/// and defined, otherwise derived from the dimension type (1D / 3D /
+/// multisample -> 2D; 2D -> 2DArray beyond one layer) — the same rule
+/// wgpu-core applies when it derives the dimension itself. The chained
+/// value is also relayed to wgpu-core in `wgt::TextureDescriptor`, which
+/// keeps a resolved dimension only on adapters without the arbitrary
+/// binding view dimensions capability (`ARBITRARY_BINDING_VIEW_DIMENSIONS`);
+/// this resolution serves the surface textures and every other adapter.
 pub fn resolve_texture_binding_view_dimension(
     dimension: native::WGPUTextureDimension,
     sample_count: u32,
@@ -1374,7 +1515,7 @@ pub fn write_adapter_info(out: &mut native::WGPUAdapterInfo, info: &wgt::Adapter
     out.adapterType = map_adapter_type(info.device_type);
     out.vendorID = info.vendor;
     out.deviceID = info.device;
-    // wgpu-types 30 carries the subgroup size range; report it instead of
+    // wgpu-types carries the subgroup size range; report it instead of
     // leaving whatever the caller had in the struct.
     out.subgroupMinSize = info.subgroup_min_size;
     out.subgroupMaxSize = info.subgroup_max_size;
@@ -1398,15 +1539,9 @@ pub fn map_features(features: &[native::WGPUFeatureName]) -> wgt::Features {
 pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureName> {
     let mut temp = Vec::new();
 
-    // webgpu.h 30: an adapter compliant with the Core level always exposes
-    // `CoreFeaturesAndLimits` (WGPUFeatureName_CoreFeaturesAndLimits). This
-    // packer only exposes Core adapters — the Compatibility adapter
-    // request is ignored on the wgc side (no compat mode compiled), so
-    // every adapter and every device lists this feature. The reverse direction
-    // (map_features) accepts it as a no-op: wgt has no associated bit, the
-    // feature is always active.
-    temp.push(native::WGPUFeatureName_CoreFeaturesAndLimits);
-
+    if features.contains(wgt::Features::CORE_FEATURES_AND_LIMITS) {
+        temp.push(native::WGPUFeatureName_CoreFeaturesAndLimits);
+    }
     if features.contains(wgt::Features::DEPTH_CLIP_CONTROL) {
         temp.push(native::WGPUFeatureName_DepthClipControl);
     }
@@ -1457,6 +1592,9 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
     }
     if features.contains(wgt::Features::PRIMITIVE_INDEX) {
         temp.push(native::WGPUFeatureName_PrimitiveIndex);
+    }
+    if features.contains(wgt::Features::TEXTURE_COMPONENT_SWIZZLE) {
+        temp.push(native::WGPUFeatureName_TextureComponentSwizzle);
     }
 
     // wgpu-rs only features
@@ -1582,13 +1720,7 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
     if features.contains(wgt::Features::SHADER_INT64_ATOMIC_ALL_OPS) {
         temp.push(native::WGPUNativeFeature_ShaderInt64AtomicAllOps);
     }
-    if features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
-        temp.push(native::WGPUNativeFeature_VulkanGoogleDisplayTiming);
-    }
-    if features.contains(wgt::Features::VULKAN_EXTERNAL_MEMORY_WIN32) {
-        temp.push(native::WGPUNativeFeature_VulkanExternalMemoryWin32);
-        temp.push(native::WGPUNativeFeature_VulkanExternalMemoryFd);
-        temp.push(native::WGPUNativeFeature_VulkanExternalMemoryDmaBuf);
+    if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES) {
         temp.push(native::WGPUNativeFeature_RayTracingPipelines);
     }
     if features.contains(wgt::Features::TEXTURE_INT64_ATOMIC) {
@@ -1621,6 +1753,21 @@ pub fn features_to_native(features: wgt::Features) -> Vec<native::WGPUFeatureNam
     if features.contains(wgt::Features::EXPERIMENTAL_MESH_SHADER_POINTS) {
         temp.push(native::WGPUNativeFeature_MeshShaderPoints);
     }
+    if features.contains(wgt::Features::UNRESTRICTED_BYTES_PER_ROW) {
+        temp.push(native::WGPUNativeFeature_UnrestrictedBytesPerRow);
+    }
+    if features.contains(wgt::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE) {
+        temp.push(native::WGPUNativeFeature_ComputePipelineSubgroupSize);
+    }
+    if features.contains(wgt::Features::DEBUG_PRINTF) {
+        temp.push(native::WGPUNativeFeature_DebugPrintf);
+    }
+    if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT) {
+        temp.push(native::WGPUNativeFeature_RayTracingPipelinesIndirect);
+    }
+    if features.contains(wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER) {
+        temp.push(native::WGPUNativeFeature_RayTracingInvocationReorder);
+    }
     if features.contains(wgt::Features::MULTISAMPLE_ARRAY) {
         temp.push(native::WGPUNativeFeature_MultisampleArray);
     }
@@ -1652,6 +1799,7 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
     use wgt::Features;
 
     match feature {
+        native::WGPUFeatureName_CoreFeaturesAndLimits => Some(Features::CORE_FEATURES_AND_LIMITS),
         native::WGPUFeatureName_DepthClipControl => Some(Features::DEPTH_CLIP_CONTROL),
         native::WGPUFeatureName_Depth32FloatStencil8 => Some(Features::DEPTH32FLOAT_STENCIL8),
         native::WGPUFeatureName_TextureCompressionBC => Some(Features::TEXTURE_COMPRESSION_BC),
@@ -1669,6 +1817,7 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
         native::WGPUFeatureName_ClipDistances => Some(Features::CLIP_DISTANCES),
         native::WGPUFeatureName_DualSourceBlending => Some(Features::DUAL_SOURCE_BLENDING),
         native::WGPUFeatureName_PrimitiveIndex => Some(Features::PRIMITIVE_INDEX),
+        native::WGPUFeatureName_TextureComponentSwizzle => Some(Features::TEXTURE_COMPONENT_SWIZZLE),
 
         // wgpu-rs only features
         native::WGPUNativeFeature_Immediates => Some(Features::IMMEDIATES),
@@ -1713,10 +1862,6 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
         native::WGPUNativeFeature_PipelineCache => Some(Features::PIPELINE_CACHE),
         native::WGPUNativeFeature_ShaderInt64AtomicMinMax => Some(Features::SHADER_INT64_ATOMIC_MIN_MAX),
         native::WGPUNativeFeature_ShaderInt64AtomicAllOps => Some(Features::SHADER_INT64_ATOMIC_ALL_OPS),
-        native::WGPUNativeFeature_VulkanGoogleDisplayTiming => Some(Features::VULKAN_GOOGLE_DISPLAY_TIMING),
-        native::WGPUNativeFeature_VulkanExternalMemoryWin32 => Some(Features::VULKAN_EXTERNAL_MEMORY_WIN32),
-        native::WGPUNativeFeature_VulkanExternalMemoryFd => Some(Features::VULKAN_EXTERNAL_MEMORY_FD),
-        native::WGPUNativeFeature_VulkanExternalMemoryDmaBuf => Some(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
         native::WGPUNativeFeature_RayTracingPipelines => Some(Features::EXPERIMENTAL_RAY_TRACING_PIPELINES),
         native::WGPUNativeFeature_TextureInt64Atomic => Some(Features::TEXTURE_INT64_ATOMIC),
         native::WGPUNativeFeature_UniformBufferBindingArrays => Some(Features::UNIFORM_BUFFER_BINDING_ARRAYS),
@@ -1728,6 +1873,11 @@ pub fn map_feature(feature: native::WGPUFeatureName) -> Option<wgt::Features> {
         native::WGPUNativeFeature_ShaderBarycentrics => Some(Features::SHADER_BARYCENTRICS),
         native::WGPUNativeFeature_SelectiveMultiview => Some(Features::SELECTIVE_MULTIVIEW),
         native::WGPUNativeFeature_MeshShaderPoints => Some(Features::EXPERIMENTAL_MESH_SHADER_POINTS),
+        native::WGPUNativeFeature_UnrestrictedBytesPerRow => Some(Features::UNRESTRICTED_BYTES_PER_ROW),
+        native::WGPUNativeFeature_ComputePipelineSubgroupSize => Some(Features::COMPUTE_PIPELINE_SUBGROUP_SIZE),
+        native::WGPUNativeFeature_DebugPrintf => Some(Features::DEBUG_PRINTF),
+        native::WGPUNativeFeature_RayTracingPipelinesIndirect => Some(Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT),
+        native::WGPUNativeFeature_RayTracingInvocationReorder => Some(Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER),
         native::WGPUNativeFeature_MultisampleArray => Some(Features::MULTISAMPLE_ARRAY),
         native::WGPUNativeFeature_CooperativeMatrix => Some(Features::EXPERIMENTAL_COOPERATIVE_MATRIX),
         native::WGPUNativeFeature_ShaderPerVertex => Some(Features::SHADER_PER_VERTEX),
@@ -1793,17 +1943,58 @@ pub fn to_native_composite_alpha_mode(
     }
 }
 
+/// webgpu.h WGPU_WHOLE_SIZE selects "to the end of the buffer" (None for
+/// wgpu-core); any other size goes as is, 0 included: an empty range,
+/// which the engine accepts for a clear and reports for a buffer binding
+/// (BindingZeroSize). The packer does not refuse it.
+#[inline]
+pub fn map_whole_size(size: u64) -> Option<u64> {
+    if size == WGPU_WHOLE_SIZE {
+        None
+    } else {
+        Some(size)
+    }
+}
+
 #[inline]
 pub fn map_bind_group_entry<'a>(
     entry: &'a native::WGPUBindGroupEntry,
     extras: Option<&native::WGPUBindGroupEntryExtras>,
     external: Option<&native::WGPUExternalTextureBindingEntry>,
+    acceleration_structure: Option<&native::WGPUAccelerationStructureBindingEntry>,
 ) -> wgc::binding_model::BindGroupEntry<'a> {
+    // WGPUAccelerationStructureBindingEntry chain: the TLAS, or a TLAS
+    // array when tlasCount is not 0.
+    if let Some(acceleration_structure) = acceleration_structure {
+        let resource = if acceleration_structure.tlasCount > 0 {
+            let tlases = make_slice(
+                acceleration_structure.tlases,
+                acceleration_structure.tlasCount,
+            )
+            .iter()
+            .map(|tlas| {
+                unsafe { tlas.as_ref() }
+                    .expect("invalid TLAS in an acceleration structure binding entry")
+                    .inner
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+            wgc::binding_model::BindingResource::AccelerationStructureArray(Cow::Owned(tlases))
+        } else {
+            let tlas = unsafe { acceleration_structure.tlas.as_ref() }
+                .expect("an acceleration structure binding needs a TLAS or a TLAS array");
+            wgc::binding_model::BindingResource::AccelerationStructure(tlas.inner.clone())
+        };
+        return wgc::binding_model::BindGroupEntry {
+            binding: entry.binding,
+            resource,
+        };
+    }
     // Standard WGPUExternalTextureBindingEntry chain: the native video path.
     if let Some(handle) = external.and_then(|external| unsafe { external.externalTexture.as_ref() }) {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::ExternalTexture(handle.id),
+            resource: wgc::binding_model::BindingResource::ExternalTexture(handle.inner.clone()),
         };
     }
     if let Some(buffer) = unsafe { entry.buffer.as_ref() } {
@@ -1811,25 +2002,21 @@ pub fn map_bind_group_entry<'a>(
             binding: entry.binding,
             resource: wgc::binding_model::BindingResource::Buffer(
                 wgc::binding_model::BufferBinding {
-                    buffer: buffer.id,
+                    buffer: buffer.inner.clone(),
                     offset: entry.offset,
-                    size: match entry.size {
-                        0 => panic!("invalid size"),
-                        WGPU_WHOLE_SIZE => None,
-                        _ => Some(entry.size),
-                    },
+                    size: map_whole_size(entry.size),
                 },
             ),
         };
     } else if let Some(sampler) = unsafe { entry.sampler.as_ref() } {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::Sampler(sampler.id),
+            resource: wgc::binding_model::BindingResource::Sampler(sampler.inner.clone()),
         };
     } else if let Some(texture_view) = unsafe { entry.textureView.as_ref() } {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::TextureView(texture_view.id),
+            resource: wgc::binding_model::BindingResource::TextureView(texture_view.inner.clone()),
         };
     } else if let Some(extras) = extras {
         if let Some(texture_views) = unsafe { extras.textureViews.as_ref() } {
@@ -1838,7 +2025,8 @@ pub fn map_bind_group_entry<'a>(
                 .map(|v| {
                     unsafe { v.as_ref() }
                         .expect("invalid texture views for bind group entry extras")
-                        .id
+                        .inner
+                        .clone()
                 })
                 .collect();
             return wgc::binding_model::BindGroupEntry {
@@ -1851,7 +2039,8 @@ pub fn map_bind_group_entry<'a>(
                 .map(|v| {
                     unsafe { v.as_ref() }
                         .expect("invalid sampler for bind group entry extras")
-                        .id
+                        .inner
+                        .clone()
                 })
                 .collect();
             return wgc::binding_model::BindGroupEntry {
@@ -1864,7 +2053,8 @@ pub fn map_bind_group_entry<'a>(
                 .map(|v| wgc::binding_model::BufferBinding {
                     buffer: unsafe { v.as_ref() }
                         .expect("invalid buffers for bind group entry extras")
-                        .id,
+                        .inner
+                        .clone(),
                     offset: entry.offset,
                     size: if entry.size == 0 {
                         None
@@ -1888,12 +2078,27 @@ pub fn map_bind_group_layout_entry(
     entry: &native::WGPUBindGroupLayoutEntry,
     extras: Option<&native::WGPUBindGroupLayoutEntryExtras>,
     external: Option<&native::WGPUExternalTextureBindingLayout>,
+    acceleration_structure: Option<&native::WGPUAccelerationStructureBindingLayout>,
 ) -> wgt::BindGroupLayoutEntry {
+    // WGPUAccelerationStructureBindingLayout chain: a TLAS binding, or an
+    // array of them when the entry's bindingArraySize is not 0.
+    if let Some(acceleration_structure) = acceleration_structure {
+        return wgt::BindGroupLayoutEntry {
+            binding: entry.binding,
+            visibility: map_shader_stage_flags(entry.visibility)
+                .expect("invalid visibility for an acceleration structure binding layout"),
+            ty: wgt::BindingType::AccelerationStructure {
+                vertex_return: acceleration_structure.vertexReturn != 0,
+            },
+            count: NonZeroU32::new(entry.bindingArraySize),
+        };
+    }
     // Standard WGPUExternalTextureBindingLayout chain: the native video path.
     if external.is_some() {
         return wgt::BindGroupLayoutEntry {
             binding: entry.binding,
-            visibility: from_u64_bits(entry.visibility).expect("invalid visibility for external texture binding layout"),
+            visibility: map_shader_stage_flags(entry.visibility)
+                .expect("invalid visibility for external texture binding layout"),
             ty: wgt::BindingType::ExternalTexture,
             count: None,
         };
@@ -2007,7 +2212,7 @@ pub fn map_bind_group_layout_entry(
     wgt::BindGroupLayoutEntry {
         ty,
         binding: entry.binding,
-        visibility: from_u64_bits(entry.visibility)
+        visibility: map_shader_stage_flags(entry.visibility)
             .expect("invalid visibility for bind group layout entry"),
         count: NonZeroU32::new(entry.bindingArraySize)
             .or_else(|| extras.and_then(|v| NonZeroU32::new(v.count))),
@@ -2219,9 +2424,70 @@ pub unsafe fn map_surface(
     panic!("Error: Unsupported Surface");
 }
 
+/// Maps the subresource range of a transition selector. A count of 0
+/// means "to the end" for both axes.
+pub(crate) fn map_texture_selector(range: &native::WGPUImageSubresourceRange) -> wgt::TextureSelector {
+    let mips_end = if range.mipLevelCount == 0 {
+        u32::MAX
+    } else {
+        range.baseMipLevel.saturating_add(range.mipLevelCount)
+    };
+    let layers_end = if range.arrayLayerCount == 0 {
+        u32::MAX
+    } else {
+        range.baseArrayLayer.saturating_add(range.arrayLayerCount)
+    };
+    wgt::TextureSelector {
+        mips: range.baseMipLevel..mips_end,
+        layers: range.baseArrayLayer..layers_end,
+    }
+}
+
+/// Reads webgpu.h WGPUTextureBindingViewDimension in the texture
+/// descriptor chain (None if absent).
+pub(crate) unsafe fn chained_texture_binding_view_dimension(
+    descriptor: &native::WGPUTextureDescriptor,
+) -> Option<native::WGPUTextureViewDimension> {
+    unsafe {
+        crate::utils::chain_entry::<native::WGPUTextureBindingViewDimension>(
+            descriptor.nextInChain,
+            native::WGPUSType_TextureBindingViewDimension,
+        )
+    }
+    .map(|chained| chained.textureBindingViewDimension)
+}
+
+/// Maps a `WGPUTextureDescriptor`. The binding view dimension of its chain
+/// (webgpu.h WGPUTextureBindingViewDimension) is relayed to wgpu-core,
+/// which validates its layer count and keeps it only on adapters without
+/// the arbitrary binding view dimensions capability (GLES class); Metal,
+/// DX12 and Vulkan adapters have it.
+pub(crate) unsafe fn map_texture_descriptor(
+    descriptor: &native::WGPUTextureDescriptor,
+) -> wgc::resource::TextureDescriptor<'_> {
+    wgc::resource::TextureDescriptor {
+        label: string_view_into_label(descriptor.label),
+        size: map_extent3d(&descriptor.size),
+        mip_level_count: descriptor.mipLevelCount,
+        sample_count: descriptor.sampleCount,
+        dimension: map_texture_dimension(descriptor.dimension)
+            .unwrap_or(wgt::TextureDimension::D2),
+        format: map_texture_format(descriptor.format)
+            .expect("invalid texture format for texture descriptor"),
+        usage: from_u64_bits(descriptor.usage)
+            .expect("invalid texture usage for texture descriptor"),
+        view_formats: make_slice(descriptor.viewFormats, descriptor.viewFormatCount)
+            .iter()
+            .map(|v| map_texture_format(*v).expect("invalid view format for texture descriptor"))
+            .collect(),
+        texture_binding_view_dimension: unsafe { chained_texture_binding_view_dimension(descriptor) }
+            .and_then(map_texture_view_dimension),
+    }
+}
+
 /// Maps the WGPUSurfaceColorManagement chain to wgpu-types' color space.
 ///
-/// `SRGB` + `Standard` is `Auto`, the wgpu 30 default. `DisplayP3` and
+/// `SRGB` + `Standard` is `Auto`, the default. `DisplayP3` and
 /// `Extended` tone mapping select the matching wide-gamut space. A request
 /// this packer cannot express is rejected rather than silently downgraded.
 fn map_surface_color_space(chain: *const native::WGPUChainedStruct) -> wgt::SurfaceColorSpace {
@@ -2245,6 +2511,10 @@ fn map_surface_color_space(chain: *const native::WGPUChainedStruct) -> wgt::Surf
             native::WGPUNativeSurfaceColorSpace_ExtendedSrgb => {
                 wgt::SurfaceColorSpace::ExtendedSrgb
             }
+            native::WGPUNativeSurfaceColorSpace_ExtendedDisplayP3 => {
+                wgt::SurfaceColorSpace::ExtendedDisplayP3
+            }
+            native::WGPUNativeSurfaceColorSpace_PassThrough => wgt::SurfaceColorSpace::PassThrough,
             _ => wgt::SurfaceColorSpace::Auto,
         };
     }
@@ -2266,10 +2536,11 @@ fn map_surface_color_space(chain: *const native::WGPUChainedStruct) -> wgt::Surf
                     wgt::SurfaceColorSpace::DisplayP3
                 }
                 (native::WGPUPredefinedColorSpace_DisplayP3, native::WGPUToneMappingMode_Extended) => {
-                    // wgpu-types has no "DisplayP3 + extended tone mapping"
-                    // variant; ExtendedSrgb is the closest extended space it
-                    // models, and silently returning sRGB would be worse.
-                    wgt::SurfaceColorSpace::ExtendedSrgb
+                    // wgpu 31 has the extended-range Display-P3 space (Metal
+                    // and the browser backend); where it is missing, the
+                    // surface configuration is rejected there rather than
+                    // presented in another gamut.
+                    wgt::SurfaceColorSpace::ExtendedDisplayP3
                 }
                 (space, mode) => {
                     panic!("unsupported surface color management: {space:?} + {mode:?}")
@@ -2409,6 +2680,151 @@ pub fn from_u64_bits<T: bitflags::Flags<Bits = u32>>(value: u64) -> Option<T> {
     T::from_bits(value as u32)
 }
 
+pub(crate) fn map_buffer_usage_flags(value: u64) -> Option<wgt::BufferUsages> {
+    const STANDARD_BITS: &[(u64, wgt::BufferUsages)] = &[
+        (native::WGPUBufferUsage_MapRead, wgt::BufferUsages::MAP_READ),
+        (native::WGPUBufferUsage_MapWrite, wgt::BufferUsages::MAP_WRITE),
+        (native::WGPUBufferUsage_CopySrc, wgt::BufferUsages::COPY_SRC),
+        (native::WGPUBufferUsage_CopyDst, wgt::BufferUsages::COPY_DST),
+        (native::WGPUBufferUsage_Index, wgt::BufferUsages::INDEX),
+        (native::WGPUBufferUsage_Vertex, wgt::BufferUsages::VERTEX),
+        (native::WGPUBufferUsage_Uniform, wgt::BufferUsages::UNIFORM),
+        (native::WGPUBufferUsage_Storage, wgt::BufferUsages::STORAGE),
+        (native::WGPUBufferUsage_Indirect, wgt::BufferUsages::INDIRECT),
+        (
+            native::WGPUBufferUsage_QueryResolve,
+            wgt::BufferUsages::QUERY_RESOLVE,
+        ),
+        // wgpu 31 native usages, in the upper 32 bits of the flags.
+        (
+            native::WGPUNativeBufferUsage_BlasInput,
+            wgt::BufferUsages::BLAS_INPUT,
+        ),
+        (
+            native::WGPUNativeBufferUsage_TlasInput,
+            wgt::BufferUsages::TLAS_INPUT,
+        ),
+    ];
+    let mut out = wgt::BufferUsages::empty();
+    let mut remaining = value;
+    for &(mask, flag) in STANDARD_BITS {
+        if remaining & mask != 0 {
+            out |= flag;
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn map_shader_stage_flags(value: u64) -> Option<wgt::ShaderStages> {
+    const STANDARD_BITS: &[(u64, wgt::ShaderStages)] = &[
+        (native::WGPUShaderStage_Vertex, wgt::ShaderStages::VERTEX),
+        (native::WGPUShaderStage_Fragment, wgt::ShaderStages::FRAGMENT),
+        (native::WGPUShaderStage_Compute, wgt::ShaderStages::COMPUTE),
+        // wgpu 31 native stages, in the upper 32 bits of the flags.
+        (native::WGPUNativeShaderStage_Task, wgt::ShaderStages::TASK),
+        (native::WGPUNativeShaderStage_Mesh, wgt::ShaderStages::MESH),
+        (
+            native::WGPUNativeShaderStage_RayGeneration,
+            wgt::ShaderStages::RAY_GENERATION,
+        ),
+        (native::WGPUNativeShaderStage_AnyHit, wgt::ShaderStages::ANY_HIT),
+        (native::WGPUNativeShaderStage_ClosestHit, wgt::ShaderStages::CLOSEST_HIT),
+        (native::WGPUNativeShaderStage_Miss, wgt::ShaderStages::MISS),
+    ];
+    let mut out = wgt::ShaderStages::empty();
+    let mut remaining = value;
+    for &(mask, flag) in STANDARD_BITS {
+        if remaining & mask != 0 {
+            out |= flag;
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn map_native_texture_uses(value: u32) -> Option<wgt::TextureUses> {
+    const BITS: &[(u32, wgt::TextureUses)] = &[
+        (
+            native::WGPUNativeTextureUses_Uninitialized as u32,
+            wgt::TextureUses::UNINITIALIZED,
+        ),
+        (
+            native::WGPUNativeTextureUses_Present as u32,
+            wgt::TextureUses::PRESENT,
+        ),
+        (
+            native::WGPUNativeTextureUses_CopySrc as u32,
+            wgt::TextureUses::COPY_SRC,
+        ),
+        (
+            native::WGPUNativeTextureUses_CopyDst as u32,
+            wgt::TextureUses::COPY_DST,
+        ),
+        (
+            native::WGPUNativeTextureUses_Resource as u32,
+            wgt::TextureUses::RESOURCE,
+        ),
+        (
+            native::WGPUNativeTextureUses_ColorTarget as u32,
+            wgt::TextureUses::COLOR_TARGET,
+        ),
+        (
+            native::WGPUNativeTextureUses_DepthStencilRead as u32,
+            wgt::TextureUses::DEPTH_READ.union(wgt::TextureUses::STENCIL_READ),
+        ),
+        (
+            native::WGPUNativeTextureUses_DepthStencilWrite as u32,
+            wgt::TextureUses::DEPTH_WRITE.union(wgt::TextureUses::STENCIL_WRITE),
+        ),
+        // wgpu 31 separates the depth and stencil aspects.
+        (native::WGPUNativeTextureUses_DepthRead as u32, wgt::TextureUses::DEPTH_READ),
+        (
+            native::WGPUNativeTextureUses_DepthWrite as u32,
+            wgt::TextureUses::DEPTH_WRITE,
+        ),
+        (native::WGPUNativeTextureUses_StencilRead as u32, wgt::TextureUses::STENCIL_READ),
+        (
+            native::WGPUNativeTextureUses_StencilWrite as u32,
+            wgt::TextureUses::STENCIL_WRITE,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageReadOnly as u32,
+            wgt::TextureUses::STORAGE_READ_ONLY,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageWriteOnly as u32,
+            wgt::TextureUses::STORAGE_WRITE_ONLY,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageReadWrite as u32,
+            wgt::TextureUses::STORAGE_READ_WRITE,
+        ),
+        (
+            native::WGPUNativeTextureUses_StorageAtomic as u32,
+            wgt::TextureUses::STORAGE_ATOMIC,
+        ),
+    ];
+    let mut out = wgt::TextureUses::empty();
+    let mut remaining = value;
+    for &(mask, flag) in BITS {
+        if remaining & mask != 0 {
+            out |= flag;
+            remaining &= !mask;
+        }
+    }
+    if remaining != 0 {
+        return None;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2464,7 +2880,7 @@ mod tests {
                 "color space {c_space:?}"
             );
         }
-        // No chain at all: wgpu 30's default.
+        // No chain at all: the default.
         assert_eq!(
             map_surface_color_space(std::ptr::null()),
             wgt::SurfaceColorSpace::Auto
@@ -2495,8 +2911,9 @@ mod tests {
         assert!(flags.contains(wgt::InstanceFlags::STRICT_WEBGPU_COMPLIANCE));
     }
 
-    /// Regression (independent review): the P010 constant and feature are
-    /// advertised, but map_texture_format panicked on the very value that
+    /// A texture format advertised in the C enum must map back without
+    /// panicking: the P010 constant and feature are advertised, but
+    /// map_texture_format panicked on the very value that
     /// to_native_texture_format emits.
     #[test]
     fn p010_round_trips() {
@@ -2505,59 +2922,256 @@ mod tests {
         assert_eq!(map_texture_format(native), Some(wgt::TextureFormat::P010));
     }
 
-    /// Regression: chaining WGPUCompatibilityModeLimits panicked inside
-    /// map_device_descriptor. The FFI wrapper contains the panic, but the
-    /// device request's callback then never settles (the consumer sees a
-    /// dead request). The chain must come back as a rejection instead, and
-    /// the same descriptor without the chain must still map.
+    /// A WGPUNativeLimits chain node with every limit undefined.
+    fn undefined_native_limits() -> native::WGPUNativeLimits {
+        native::WGPUNativeLimits {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_NativeLimits,
+            },
+            maxNonSamplerBindings: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBindingArrayElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBindingArraySamplerElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMultiviewViewCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskWorkgroupTotalCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskWorkgroupsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshWorkgroupTotalCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshWorkgroupsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskInvocationsPerWorkgroup: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskInvocationsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshInvocationsPerWorkgroup: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshInvocationsPerDimension: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTaskPayloadSize: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshOutputVertices: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshOutputPrimitives: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshOutputLayers: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxMeshMultiviewViewCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBlasPrimitiveCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBlasGeometryCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxTlasInstanceCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxAccelerationStructuresPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBuffersAndAccelerationStructuresPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxRayDispatchCount: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxRayRecursionDepth: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxBindingArrayAccelerationStructureElementsPerShaderStage: native::WGPU_LIMIT_U32_UNDEFINED,
+        }
+    }
+
     #[test]
-    fn compatibility_mode_limits_chain_is_rejected_not_panicked() {
-        let compat = native::WGPUCompatibilityModeLimits {
+    fn limits_in_and_out_walk_full_chain_both_orders() {
+        let mut base = wgt::Limits::default();
+        base.max_storage_buffers_in_vertex_stage = 1;
+        base.max_storage_textures_in_vertex_stage = 2;
+        base.max_storage_buffers_in_fragment_stage = 3;
+        base.max_storage_textures_in_fragment_stage = 4;
+        base.max_non_sampler_bindings = 100;
+
+        // IN order 1: compat -> native
+        let mut native_in = undefined_native_limits();
+        native_in.maxNonSamplerBindings = 256;
+        let compat_in = native::WGPUCompatibilityModeLimits {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::addr_of!(native_in.chain).cast_mut(),
+                sType: native::WGPUSType_CompatibilityModeLimits,
+            },
+            maxStorageBuffersInVertexStage: 4,
+            maxStorageTexturesInVertexStage: native::WGPU_LIMIT_U32_UNDEFINED,
+            maxStorageBuffersInFragmentStage: 8,
+            maxStorageTexturesInFragmentStage: 5,
+        };
+        let mut limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+        limits.nextInChain = std::ptr::addr_of!(compat_in.chain).cast_mut();
+        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.requiredLimits = &limits;
+
+        let (desc, _) = unsafe { map_device_descriptor(&descriptor, base.clone(), None, None) }
+            .expect("compat -> native chain must map");
+        assert_eq!(desc.required_limits.max_storage_buffers_in_vertex_stage, 4);
+        assert_eq!(desc.required_limits.max_storage_textures_in_vertex_stage, 2);
+        assert_eq!(desc.required_limits.max_storage_buffers_in_fragment_stage, 8);
+        assert_eq!(desc.required_limits.max_storage_textures_in_fragment_stage, 5);
+        assert_eq!(desc.required_limits.max_non_sampler_bindings, 256);
+
+        // IN order 2: native -> compat
+        let compat_in2 = native::WGPUCompatibilityModeLimits {
             chain: native::WGPUChainedStruct {
                 next: std::ptr::null_mut(),
                 sType: native::WGPUSType_CompatibilityModeLimits,
             },
-            maxStorageBuffersInVertexStage: 4,
-            maxStorageTexturesInVertexStage: 2,
+            maxStorageBuffersInVertexStage: 6,
+            maxStorageTexturesInVertexStage: 7,
             maxStorageBuffersInFragmentStage: 8,
-            maxStorageTexturesInFragmentStage: 4,
+            maxStorageTexturesInFragmentStage: 9,
         };
-        // Both structs are plain repr(C) PODs (integers, raw pointers,
-        // Option<fn> callbacks): zeroed is a valid "everything absent"
-        // descriptor, with only the chain pointers wired up by hand.
+        let mut native_in2 = native_in;
+        native_in2.chain.next = std::ptr::addr_of!(compat_in2.chain).cast_mut();
+        let mut limits2: native::WGPULimits = unsafe { std::mem::zeroed() };
+        limits2.nextInChain = std::ptr::addr_of!(native_in2.chain).cast_mut();
+        descriptor.requiredLimits = &limits2;
+        let (desc2, _) = unsafe { map_device_descriptor(&descriptor, base.clone(), None, None) }
+            .expect("native -> compat chain must map");
+        assert_eq!(desc2.required_limits.max_storage_buffers_in_vertex_stage, 6);
+        assert_eq!(desc2.required_limits.max_storage_textures_in_vertex_stage, 7);
+        assert_eq!(desc2.required_limits.max_storage_buffers_in_fragment_stage, 8);
+        assert_eq!(desc2.required_limits.max_storage_textures_in_fragment_stage, 9);
+        assert_eq!(desc2.required_limits.max_non_sampler_bindings, 256);
+
+        // OUT both orders: compat -> native and native -> compat
+        let mut out_wgt = wgt::Limits::default();
+        out_wgt.max_storage_buffers_in_vertex_stage = 11;
+        out_wgt.max_storage_textures_in_vertex_stage = 12;
+        out_wgt.max_storage_buffers_in_fragment_stage = 13;
+        out_wgt.max_storage_textures_in_fragment_stage = 14;
+        out_wgt.max_non_sampler_bindings = 777;
+
+        for compat_first in [true, false] {
+            let mut out_compat: native::WGPUCompatibilityModeLimits = unsafe { std::mem::zeroed() };
+            out_compat.chain.sType = native::WGPUSType_CompatibilityModeLimits;
+            let mut out_native: native::WGPUNativeLimits = unsafe { std::mem::zeroed() };
+            out_native.chain.sType = native::WGPUSType_NativeLimits;
+            let mut out_limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+            if compat_first {
+                out_compat.chain.next = std::ptr::addr_of_mut!(out_native.chain);
+                out_limits.nextInChain = std::ptr::addr_of_mut!(out_compat.chain);
+            } else {
+                out_native.chain.next = std::ptr::addr_of_mut!(out_compat.chain);
+                out_limits.nextInChain = std::ptr::addr_of_mut!(out_native.chain);
+            }
+            write_limits_struct(out_wgt.clone(), &mut out_limits);
+            assert_eq!(out_compat.maxStorageBuffersInVertexStage, 11);
+            assert_eq!(out_compat.maxStorageTexturesInVertexStage, 12);
+            assert_eq!(out_compat.maxStorageBuffersInFragmentStage, 13);
+            assert_eq!(out_compat.maxStorageTexturesInFragmentStage, 14);
+            assert_eq!(out_native.maxNonSamplerBindings, 777);
+        }
+    }
+
+    #[test]
+    fn device_descriptor_relays_default_queue_label() {
+        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.defaultQueue.label = native::WGPUStringView {
+            data: std::ptr::null(),
+            length: WGPU_STRLEN,
+        };
+        let (desc_none, _) =
+            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
+                .expect("descriptor with undefined defaultQueue label must map");
+        assert_eq!(desc_none.default_queue.label, None);
+
+        let name = b"main-queue";
+        descriptor.defaultQueue.label = native::WGPUStringView {
+            data: name.as_ptr() as *const std::ffi::c_char,
+            length: name.len(),
+        };
+        let (desc_named, _) =
+            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
+                .expect("descriptor with defaultQueue label must map");
+        assert_eq!(
+            desc_named.default_queue.label,
+            Some(std::borrow::Cow::Borrowed("main-queue"))
+        );
+    }
+
+    /// Regression: the 13 mesh-shader limits were nested under the
+    /// `maxMultiviewViewCount` override, so a chain that set only the
+    /// multiview count pushed every mesh limit to the chain's raw value
+    /// (`WGPU_LIMIT_U32_UNDEFINED` with the header defaults) and the device
+    /// request was rejected. Every native limit is read on its own, the
+    /// ray tracing ones included.
+    #[test]
+    fn native_limits_are_read_one_by_one() {
+        let base = wgt::Limits::default();
+        let mut native_limits = undefined_native_limits();
         let mut limits: native::WGPULimits = unsafe { std::mem::zeroed() };
-        limits.nextInChain = std::ptr::addr_of!(compat.chain).cast_mut();
-        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
-        descriptor.requiredLimits = &limits;
+        limits.nextInChain = std::ptr::addr_of_mut!(native_limits.chain);
 
-        let Err(message) = (
-            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
-        ) else {
-            panic!("WGPUCompatibilityModeLimits must be rejected, not mapped");
-        };
-        assert!(
-            message.contains("WGPUCompatibilityModeLimits"),
-            "the rejection should name the chain: {message}"
-        );
-        assert!(
-            message.contains("maxStorageBuffersInVertexStage=4"),
-            "the rejection should report the requested values: {message}"
-        );
+        // The multiview count alone: the mesh limits keep their base values.
+        native_limits.maxMultiviewViewCount = 8;
+        let mapped = map_required_limits(&limits, base.clone(), Some(&native_limits), None);
+        assert_eq!(mapped.max_multiview_view_count, 8);
+        assert_eq!(mapped.max_mesh_multiview_view_count, base.max_mesh_multiview_view_count);
+        assert_eq!(mapped.max_mesh_output_vertices, base.max_mesh_output_vertices);
+        assert_eq!(mapped.max_task_workgroup_total_count, base.max_task_workgroup_total_count);
 
-        // Control: without the chain, the same descriptor maps and the
-        // request would proceed — the rejection targets the chain only.
-        // Note the zeroed struct's fields are 0, which map_required_limits
-        // honours as explicit overrides; one field is set here to check the
-        // request path applies the requested limits.
-        let mut plain: native::WGPULimits = unsafe { std::mem::zeroed() };
-        plain.maxBindGroups = 8;
-        let mut descriptor: native::WGPUDeviceDescriptor = unsafe { std::mem::zeroed() };
-        descriptor.requiredLimits = &plain;
-        let (desc, error_callback) =
-            unsafe { map_device_descriptor(&descriptor, wgt::Limits::default(), None, None) }
-                .expect("a descriptor without the chain must map");
-        assert_eq!(desc.required_limits.max_bind_groups, 8);
-        assert!(error_callback.is_none());
+        // A mesh limit and two ray tracing limits, each on its own.
+        native_limits = undefined_native_limits();
+        native_limits.maxMeshOutputVertices = 256;
+        native_limits.maxTlasInstanceCount = 4096;
+        native_limits.maxRayRecursionDepth = 2;
+        let mapped = map_required_limits(&limits, base.clone(), Some(&native_limits), None);
+        assert_eq!(mapped.max_mesh_output_vertices, 256);
+        assert_eq!(mapped.max_tlas_instance_count, 4096);
+        assert_eq!(mapped.max_ray_recursion_depth, 2);
+        assert_eq!(mapped.max_multiview_view_count, base.max_multiview_view_count);
+        assert_eq!(mapped.max_mesh_output_primitives, base.max_mesh_output_primitives);
+        assert_eq!(mapped.max_blas_primitive_count, base.max_blas_primitive_count);
+        assert_eq!(mapped.max_ray_dispatch_count, base.max_ray_dispatch_count);
+
+        // Every native limit set to a distinct value: each one is read
+        // (requiredLimits), and the whole set comes back (GetLimits).
+        let mut all = undefined_native_limits();
+        all.maxNonSamplerBindings = 1;
+        all.maxBindingArrayElementsPerShaderStage = 2;
+        all.maxBindingArraySamplerElementsPerShaderStage = 3;
+        all.maxMultiviewViewCount = 4;
+        all.maxTaskWorkgroupTotalCount = 5;
+        all.maxTaskWorkgroupsPerDimension = 6;
+        all.maxMeshWorkgroupTotalCount = 7;
+        all.maxMeshWorkgroupsPerDimension = 8;
+        all.maxTaskInvocationsPerWorkgroup = 9;
+        all.maxTaskInvocationsPerDimension = 10;
+        all.maxMeshInvocationsPerWorkgroup = 11;
+        all.maxMeshInvocationsPerDimension = 12;
+        all.maxTaskPayloadSize = 13;
+        all.maxMeshOutputVertices = 14;
+        all.maxMeshOutputPrimitives = 15;
+        all.maxMeshOutputLayers = 16;
+        all.maxMeshMultiviewViewCount = 17;
+        all.maxBlasPrimitiveCount = 18;
+        all.maxBlasGeometryCount = 19;
+        all.maxTlasInstanceCount = 20;
+        all.maxAccelerationStructuresPerShaderStage = 21;
+        all.maxBuffersAndAccelerationStructuresPerShaderStage = 22;
+        all.maxRayDispatchCount = 23;
+        all.maxRayRecursionDepth = 24;
+        all.maxBindingArrayAccelerationStructureElementsPerShaderStage = 25;
+        let mapped = map_required_limits(&limits, base, Some(&all), None);
+        let mut out = undefined_native_limits();
+        let mut out_limits: native::WGPULimits = unsafe { std::mem::zeroed() };
+        out_limits.nextInChain = std::ptr::addr_of_mut!(out.chain);
+        write_limits_struct(mapped, &mut out_limits);
+        macro_rules! check {
+            ($($c:ident => $r:ident),* $(,)?) => {
+                $( assert_eq!(out.$c, all.$c, stringify!($c)); )*
+            };
+        }
+        check!(
+            maxNonSamplerBindings => max_non_sampler_bindings,
+            maxBindingArrayElementsPerShaderStage => max_binding_array_elements_per_shader_stage,
+            maxBindingArraySamplerElementsPerShaderStage => max_binding_array_sampler_elements_per_shader_stage,
+            maxMultiviewViewCount => max_multiview_view_count,
+            maxTaskWorkgroupTotalCount => max_task_workgroup_total_count,
+            maxTaskWorkgroupsPerDimension => max_task_workgroups_per_dimension,
+            maxMeshWorkgroupTotalCount => max_mesh_workgroup_total_count,
+            maxMeshWorkgroupsPerDimension => max_mesh_workgroups_per_dimension,
+            maxTaskInvocationsPerWorkgroup => max_task_invocations_per_workgroup,
+            maxTaskInvocationsPerDimension => max_task_invocations_per_dimension,
+            maxMeshInvocationsPerWorkgroup => max_mesh_invocations_per_workgroup,
+            maxMeshInvocationsPerDimension => max_mesh_invocations_per_dimension,
+            maxTaskPayloadSize => max_task_payload_size,
+            maxMeshOutputVertices => max_mesh_output_vertices,
+            maxMeshOutputPrimitives => max_mesh_output_primitives,
+            maxMeshOutputLayers => max_mesh_output_layers,
+            maxMeshMultiviewViewCount => max_mesh_multiview_view_count,
+            maxBlasPrimitiveCount => max_blas_primitive_count,
+            maxBlasGeometryCount => max_blas_geometry_count,
+            maxTlasInstanceCount => max_tlas_instance_count,
+            maxAccelerationStructuresPerShaderStage => max_acceleration_structures_per_shader_stage,
+            maxBuffersAndAccelerationStructuresPerShaderStage => max_buffers_and_acceleration_structures_per_shader_stage,
+            maxRayDispatchCount => max_ray_dispatch_count,
+            maxRayRecursionDepth => max_ray_recursion_depth,
+            maxBindingArrayAccelerationStructureElementsPerShaderStage => max_binding_array_acceleration_structure_elements_per_shader_stage,
+        );
     }
 
     #[test]
@@ -2595,9 +3209,169 @@ mod tests {
         extras.budgetForDeviceCreation = &creation;
         extras.budgetForDeviceLoss = &loss;
         let base: native::WGPUInstanceDescriptor = unsafe { std::mem::zeroed() };
-        let mapped = unsafe { map_instance_descriptor(&base, Some(&extras)) };
+        let mapped = unsafe { map_instance_descriptor(&base, Some(&extras), None, None) };
         assert_eq!(mapped.memory_budget_thresholds.for_resource_creation, Some(5));
         assert_eq!(mapped.memory_budget_thresholds.for_device_loss, Some(90));
+    }
+
+    /// The Vulkan and DX12 backend option chains are read on their own,
+    /// whether or not a WGPUInstanceExtras is chained: each Agility SDK
+    /// configuration reaches its own backend.
+    #[test]
+    fn instance_backend_options_chains_work_with_or_without_extras() {
+        let vulkan_sdk_path = b"./d3d12";
+        let dx12_sdk_path = b"./dx12";
+        let vulkan_sdk = native::WGPUDx12AgilitySdk {
+            sdkVersion: 614,
+            sdkPath: native::WGPUStringView {
+                data: vulkan_sdk_path.as_ptr() as *const std::ffi::c_char,
+                length: vulkan_sdk_path.len(),
+            },
+            onLoadFailure: native::WGPUDx12AgilitySdkLoadFailure_Error,
+        };
+        let dx12_sdk = native::WGPUDx12AgilitySdk {
+            sdkVersion: 615,
+            sdkPath: native::WGPUStringView {
+                data: dx12_sdk_path.as_ptr() as *const std::ffi::c_char,
+                length: dx12_sdk_path.len(),
+            },
+            onLoadFailure: native::WGPUDx12AgilitySdkLoadFailure_Fallback,
+        };
+        let mut vulkan = native::WGPUVulkanBackendOptionsExtras {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_VulkanBackendOptionsExtras,
+            },
+            swapchainKind: native::WGPUVulkanSwapchainKind_DxgiFromHwnd,
+            agilitySdk: &vulkan_sdk,
+        };
+        let mut dx12 = native::WGPUDx12BackendOptionsExtras {
+            chain: native::WGPUChainedStruct {
+                next: &mut vulkan.chain,
+                sType: native::WGPUSType_Dx12BackendOptionsExtras,
+            },
+            agilitySdk: &dx12_sdk,
+        };
+        let mut descriptor: native::WGPUInstanceDescriptor = unsafe { std::mem::zeroed() };
+
+        // Case 1: no WGPUInstanceExtras, the DX12 node ahead of the Vulkan one.
+        descriptor.nextInChain = &mut dx12.chain;
+        let desc = unsafe {
+            follow_chain!(
+                map_instance_descriptor(
+                    (&descriptor),
+                    WGPUSType_InstanceExtras => native::WGPUInstanceExtras,
+                    WGPUSType_VulkanBackendOptionsExtras => native::WGPUVulkanBackendOptionsExtras,
+                    WGPUSType_Dx12BackendOptionsExtras => native::WGPUDx12BackendOptionsExtras
+                )
+            )
+        };
+        assert_eq!(
+            desc.backend_options.vulkan.swapchain_kind,
+            wgt::VulkanSwapchainKind::DxgiFromHwnd
+        );
+        assert_eq!(
+            desc.backend_options.vulkan.agility_sdk,
+            Some(wgt::Dx12AgilitySDK {
+                sdk_version: 614,
+                sdk_path: "./d3d12".to_string(),
+                on_load_failure: wgt::Dx12AgilitySDKLoadFailure::Error,
+            })
+        );
+        assert_eq!(
+            desc.backend_options.dx12.agility_sdk,
+            Some(wgt::Dx12AgilitySDK {
+                sdk_version: 615,
+                sdk_path: "./dx12".to_string(),
+                on_load_failure: wgt::Dx12AgilitySDKLoadFailure::Fallback,
+            })
+        );
+
+        // Case 2: a WGPUInstanceExtras ahead, a Vulkan node without SDK.
+        let mut vulkan_bare = native::WGPUVulkanBackendOptionsExtras {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_VulkanBackendOptionsExtras,
+            },
+            swapchainKind: native::WGPUVulkanSwapchainKind_DxgiFromVisual,
+            agilitySdk: std::ptr::null(),
+        };
+        let mut extras: native::WGPUInstanceExtras = unsafe { std::mem::zeroed() };
+        extras.chain = native::WGPUChainedStruct {
+            next: std::ptr::addr_of_mut!(vulkan_bare.chain),
+            sType: native::WGPUSType_InstanceExtras,
+        };
+        let mut descriptor: native::WGPUInstanceDescriptor = unsafe { std::mem::zeroed() };
+        descriptor.nextInChain = &mut extras.chain;
+        let desc = unsafe {
+            follow_chain!(
+                map_instance_descriptor(
+                    (&descriptor),
+                    WGPUSType_InstanceExtras => native::WGPUInstanceExtras,
+                    WGPUSType_VulkanBackendOptionsExtras => native::WGPUVulkanBackendOptionsExtras,
+                    WGPUSType_Dx12BackendOptionsExtras => native::WGPUDx12BackendOptionsExtras
+                )
+            )
+        };
+        assert_eq!(
+            desc.backend_options.vulkan.swapchain_kind,
+            wgt::VulkanSwapchainKind::DxgiFromVisual
+        );
+        assert!(desc.backend_options.vulkan.agility_sdk.is_none());
+        assert!(desc.backend_options.dx12.agility_sdk.is_none());
+    }
+
+    /// The acceleration structure chain of a bind group layout entry maps to
+    /// wgpu-types' acceleration structure binding type.
+    #[test]
+    fn acceleration_structure_binding_layout_is_mapped() {
+        let mut entry: native::WGPUBindGroupLayoutEntry = unsafe { std::mem::zeroed() };
+        entry.binding = 3;
+        entry.visibility = native::WGPUShaderStage_Compute;
+
+        let layout = native::WGPUAccelerationStructureBindingLayout {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_AccelerationStructureBindingLayout,
+            },
+            vertexReturn: 1,
+        };
+        let mapped = map_bind_group_layout_entry(&entry, None, None, Some(&layout));
+        assert_eq!(
+            mapped.ty,
+            wgt::BindingType::AccelerationStructure { vertex_return: true }
+        );
+        assert_eq!(mapped.binding, 3);
+        assert_eq!(mapped.visibility, wgt::ShaderStages::COMPUTE);
+        assert_eq!(mapped.count, None);
+
+        let layout = native::WGPUAccelerationStructureBindingLayout {
+            vertexReturn: 0,
+            ..layout
+        };
+        assert_eq!(
+            map_bind_group_layout_entry(&entry, None, None, Some(&layout)).ty,
+            wgt::BindingType::AccelerationStructure { vertex_return: false }
+        );
+
+        // An array of TLAS: the entry's bindingArraySize is the array size
+        // (wgpu-core refuses an array bound to a layout without one).
+        entry.bindingArraySize = 2;
+        assert_eq!(
+            map_bind_group_layout_entry(&entry, None, None, Some(&layout)).count,
+            std::num::NonZeroU32::new(2)
+        );
+    }
+
+    /// webgpu.h WGPU_WHOLE_SIZE selects "to the end of the buffer" (None for
+    /// wgpu-core); any other size goes as is, 0 included: an empty range,
+    /// which the engine accepts for a clear and reports for a buffer
+    /// binding (BindingZeroSize). The packer does not refuse it.
+    #[test]
+    fn whole_size_and_zero_are_relayed_as_is() {
+        assert_eq!(map_whole_size(0), Some(0));
+        assert_eq!(map_whole_size(64), Some(64));
+        assert_eq!(map_whole_size(WGPU_WHOLE_SIZE), None);
     }
 
     #[test]
@@ -2607,7 +3381,7 @@ mod tests {
         let mut entry: native::WGPUBindGroupLayoutEntry = unsafe { std::mem::zeroed() };
         entry.binding = 0;
         entry.texture.sampleType = native::WGPUTextureSampleType_Float;
-        match map_bind_group_layout_entry(&entry, None, None).ty {
+        match map_bind_group_layout_entry(&entry, None, None, None).ty {
             wgt::BindingType::Texture { view_dimension, .. } => {
                 assert_eq!(view_dimension, wgt::TextureViewDimension::D2);
             }
@@ -2618,7 +3392,7 @@ mod tests {
         entry.binding = 0;
         entry.storageTexture.access = native::WGPUStorageTextureAccess_WriteOnly;
         entry.storageTexture.format = native::WGPUTextureFormat_RGBA8Unorm;
-        match map_bind_group_layout_entry(&entry, None, None).ty {
+        match map_bind_group_layout_entry(&entry, None, None, None).ty {
             wgt::BindingType::StorageTexture { view_dimension, .. } => {
                 assert_eq!(view_dimension, wgt::TextureViewDimension::D2);
             }
@@ -2635,8 +3409,350 @@ mod tests {
         entry.buffer.type_ = native::WGPUBufferBindingType_Uniform;
         entry.bindingArraySize = 4;
         assert_eq!(
-            map_bind_group_layout_entry(&entry, None, None).count,
+            map_bind_group_layout_entry(&entry, None, None, None).count,
             std::num::NonZeroU32::new(4)
         );
+    }
+
+    /// The standard buffer usages map; WGPUBufferUsage_TexelBuffer (1 << 10,
+    /// which once aliased BLAS_INPUT) stays rejected; the native usages live
+    /// in the upper 32 bits of the flags. Likewise for the shader stages.
+    #[test]
+    fn native_buffer_usage_and_shader_stage_upper_bits() {
+        assert_eq!(
+            map_buffer_usage_flags(0x200),
+            Some(wgt::BufferUsages::QUERY_RESOLVE)
+        );
+        assert_eq!(map_buffer_usage_flags(0x400), None);
+        assert_eq!(map_buffer_usage_flags(0), Some(wgt::BufferUsages::empty()));
+
+        assert_eq!(native::WGPUNativeBufferUsage_BlasInput, 1u64 << 32);
+        assert_eq!(native::WGPUNativeBufferUsage_TlasInput, 1u64 << 33);
+        assert_eq!(
+            map_buffer_usage_flags(native::WGPUNativeBufferUsage_BlasInput),
+            Some(wgt::BufferUsages::BLAS_INPUT)
+        );
+        assert_eq!(
+            map_buffer_usage_flags(native::WGPUNativeBufferUsage_TlasInput),
+            Some(wgt::BufferUsages::TLAS_INPUT)
+        );
+        assert_eq!(
+            map_buffer_usage_flags(
+                native::WGPUBufferUsage_Storage | native::WGPUNativeBufferUsage_BlasInput
+            ),
+            Some(wgt::BufferUsages::STORAGE | wgt::BufferUsages::BLAS_INPUT)
+        );
+        assert_eq!(map_buffer_usage_flags(1u64 << 34), None);
+
+        assert_eq!(
+            map_shader_stage_flags(7),
+            Some(
+                wgt::ShaderStages::VERTEX
+                    | wgt::ShaderStages::FRAGMENT
+                    | wgt::ShaderStages::COMPUTE
+            )
+        );
+        assert_eq!(map_shader_stage_flags(8), None);
+        for (shift, stage) in [
+            (32, wgt::ShaderStages::TASK),
+            (33, wgt::ShaderStages::MESH),
+            (34, wgt::ShaderStages::RAY_GENERATION),
+            (35, wgt::ShaderStages::ANY_HIT),
+            (36, wgt::ShaderStages::CLOSEST_HIT),
+            (37, wgt::ShaderStages::MISS),
+        ] {
+            assert_eq!(
+                map_shader_stage_flags(1u64 << shift),
+                Some(stage),
+                "native shader stage bit {shift}"
+            );
+        }
+        assert_eq!(
+            map_shader_stage_flags(
+                native::WGPUShaderStage_Vertex | native::WGPUNativeShaderStage_Mesh
+            ),
+            Some(wgt::ShaderStages::VERTEX | wgt::ShaderStages::MESH)
+        );
+        assert_eq!(
+            map_shader_stage_flags(native::WGPUShaderStage_Vertex | (1u64 << 38)),
+            None
+        );
+    }
+
+    /// wgpu 31 native features: five more round-trip through their
+    /// WGPUNativeFeature names.
+    #[test]
+    fn native_features_31_round_trip() {
+        for (name, feature) in [
+            (
+                native::WGPUNativeFeature_UnrestrictedBytesPerRow,
+                wgt::Features::UNRESTRICTED_BYTES_PER_ROW,
+            ),
+            (
+                native::WGPUNativeFeature_ComputePipelineSubgroupSize,
+                wgt::Features::COMPUTE_PIPELINE_SUBGROUP_SIZE,
+            ),
+            (native::WGPUNativeFeature_DebugPrintf, wgt::Features::DEBUG_PRINTF),
+            (
+                native::WGPUNativeFeature_RayTracingPipelinesIndirect,
+                wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES_INDIRECT,
+            ),
+            (
+                native::WGPUNativeFeature_RayTracingInvocationReorder,
+                wgt::Features::EXPERIMENTAL_RAY_TRACING_INVOCATION_REORDER,
+            ),
+        ] {
+            assert_eq!(map_feature(name), Some(feature), "WGPUNativeFeature {name}");
+            assert!(
+                features_to_native(feature).contains(&name),
+                "{feature:?} must be reported"
+            );
+        }
+    }
+
+    /// wgpu 31 instance flag: debug printf statements in shaders.
+    #[test]
+    fn instance_flag_debug_printf_is_mapped() {
+        assert_eq!(native::WGPUInstanceFlag_DebugPrintf, 1 << 8);
+        let flags = map_instance_flags(native::WGPUInstanceFlag_DebugPrintf);
+        assert_eq!(flags, wgt::InstanceFlags::DEBUG_PRINTF);
+    }
+
+    /// wgpu 31 downlevel flags: the two new bits are wgpu-types' own.
+    #[test]
+    fn downlevel_flags_31_bits_match_wgpu_types() {
+        // The C enum type is u32 or i32 depending on the target: compare as u32.
+        assert_eq!(
+            native::WGPUNativeDownlevelFlags_LinearInterpolation as u32,
+            wgt::DownlevelFlags::LINEAR_INTERPOLATION.bits()
+        );
+        assert_eq!(
+            native::WGPUNativeDownlevelFlags_ArbitraryBindingViewDimensions as u32,
+            wgt::DownlevelFlags::ARBITRARY_BINDING_VIEW_DIMENSIONS.bits()
+        );
+    }
+
+    /// wgpu 31 surface color spaces: extended-range Display-P3 and the
+    /// pass-through space, through the native extras chain. The standard
+    /// chain's "DisplayP3 + Extended" is the former (it used to fall back
+    /// to extended sRGB, the closest space wgpu-types had).
+    #[test]
+    fn surface_color_space_extended_p3_and_pass_through_mapped() {
+        for (c_space, expected) in [
+            (
+                native::WGPUNativeSurfaceColorSpace_ExtendedDisplayP3,
+                wgt::SurfaceColorSpace::ExtendedDisplayP3,
+            ),
+            (
+                native::WGPUNativeSurfaceColorSpace_PassThrough,
+                wgt::SurfaceColorSpace::PassThrough,
+            ),
+        ] {
+            let extras = native::WGPUSurfaceColorManagementExtras {
+                chain: native::WGPUChainedStruct {
+                    next: std::ptr::null_mut(),
+                    sType: native::WGPUSType_SurfaceColorManagementExtras,
+                },
+                colorSpace: c_space,
+                toneMappingMode: native::WGPUToneMappingMode_Standard,
+            };
+            assert_eq!(
+                map_surface_color_space(&extras.chain as *const _),
+                expected,
+                "color space {c_space:?}"
+            );
+        }
+
+        let standard = native::WGPUSurfaceColorManagement {
+            chain: native::WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: native::WGPUSType_SurfaceColorManagement,
+            },
+            colorSpace: native::WGPUPredefinedColorSpace_DisplayP3,
+            toneMappingMode: native::WGPUToneMappingMode_Extended,
+        };
+        assert_eq!(
+            map_surface_color_space(&standard.chain as *const _),
+            wgt::SurfaceColorSpace::ExtendedDisplayP3
+        );
+    }
+
+    /// wgpu 31 separates the depth and stencil texture uses: four bits of
+    /// their own, beside the combined depth-stencil ones.
+    #[test]
+    fn native_texture_uses_separated_depth_stencil_bits() {
+        for (bit, uses) in [
+            (12, wgt::TextureUses::DEPTH_READ),
+            (13, wgt::TextureUses::DEPTH_WRITE),
+            (14, wgt::TextureUses::STENCIL_READ),
+            (15, wgt::TextureUses::STENCIL_WRITE),
+        ] {
+            assert_eq!(
+                map_native_texture_uses(1 << bit),
+                Some(uses),
+                "texture use bit {bit}"
+            );
+        }
+        assert_eq!(
+            map_native_texture_uses(1 << 12 | 1 << 15),
+            Some(wgt::TextureUses::DEPTH_READ | wgt::TextureUses::STENCIL_WRITE)
+        );
+        assert_eq!(map_native_texture_uses(1 << 16), None);
+    }
+
+    #[test]
+    fn native_texture_uses_map_by_name() {
+        assert_eq!(
+            map_native_texture_uses(1 << 6),
+            Some(wgt::TextureUses::DEPTH_READ | wgt::TextureUses::STENCIL_READ)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 7),
+            Some(wgt::TextureUses::DEPTH_WRITE | wgt::TextureUses::STENCIL_WRITE)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 8),
+            Some(wgt::TextureUses::STORAGE_READ_ONLY)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 9),
+            Some(wgt::TextureUses::STORAGE_WRITE_ONLY)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 10),
+            Some(wgt::TextureUses::STORAGE_READ_WRITE)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 11),
+            Some(wgt::TextureUses::STORAGE_ATOMIC)
+        );
+        assert_eq!(
+            map_native_texture_uses(1 << 5),
+            Some(wgt::TextureUses::COLOR_TARGET)
+        );
+        // Bits 12..15 are the wgpu 31 depth/stencil uses; 16 is unknown.
+        assert_eq!(map_native_texture_uses(1 << 16), None);
+    }
+
+    #[test]
+    fn removed_vulkan_features_are_not_requested() {
+        for f in [
+            native::WGPUNativeFeature_VulkanGoogleDisplayTiming,
+            native::WGPUNativeFeature_VulkanExternalMemoryWin32,
+            native::WGPUNativeFeature_VulkanExternalMemoryFd,
+            native::WGPUNativeFeature_VulkanExternalMemoryDmaBuf,
+        ] {
+            assert_eq!(map_feature(f as native::WGPUFeatureName), None);
+        }
+    }
+
+    #[test]
+    fn core_features_and_limits_is_mapped_faithfully() {
+        assert!(
+            !features_to_native(wgt::Features::empty())
+                .contains(&native::WGPUFeatureName_CoreFeaturesAndLimits)
+        );
+        assert!(
+            features_to_native(wgt::Features::CORE_FEATURES_AND_LIMITS)
+                .contains(&native::WGPUFeatureName_CoreFeaturesAndLimits)
+        );
+        assert_eq!(
+            map_feature(native::WGPUFeatureName_CoreFeaturesAndLimits),
+            Some(wgt::Features::CORE_FEATURES_AND_LIMITS)
+        );
+    }
+
+    #[test]
+    fn texture_component_swizzle_feature_round_trips() {
+        assert_eq!(
+            map_feature(native::WGPUFeatureName_TextureComponentSwizzle),
+            Some(wgt::Features::TEXTURE_COMPONENT_SWIZZLE)
+        );
+        assert!(
+            features_to_native(wgt::Features::TEXTURE_COMPONENT_SWIZZLE)
+                .contains(&native::WGPUFeatureName_TextureComponentSwizzle)
+        );
+    }
+
+    #[test]
+    fn vertex_format_snorm10_10_10_2_is_mapped() {
+        assert_eq!(
+            map_vertex_format(native::WGPUVertexFormat_Snorm10_10_10_2),
+            Ok(wgt::VertexFormat::Snorm10_10_10_2)
+        );
+    }
+
+    #[test]
+    fn texture_component_swizzle_undefined_maps_to_channel_identity() {
+        // Undefined keeps the channel's own component, so the header's
+        // zero-initialized struct is the identity swizzle.
+        let mut swizzle = native::WGPUTextureComponentSwizzle {
+            r: native::WGPUComponentSwizzle_Undefined,
+            g: native::WGPUComponentSwizzle_Zero,
+            b: native::WGPUComponentSwizzle_One,
+            a: native::WGPUComponentSwizzle_Undefined,
+        };
+        assert_eq!(
+            map_texture_component_swizzle(&swizzle),
+            wgt::TextureComponentSwizzle {
+                r: wgt::ComponentSwizzle::R,
+                g: wgt::ComponentSwizzle::Zero,
+                b: wgt::ComponentSwizzle::One,
+                a: wgt::ComponentSwizzle::A,
+            }
+        );
+        for (native_value, wgt_value) in [
+            (native::WGPUComponentSwizzle_Zero, wgt::ComponentSwizzle::Zero),
+            (native::WGPUComponentSwizzle_One, wgt::ComponentSwizzle::One),
+            (native::WGPUComponentSwizzle_R, wgt::ComponentSwizzle::R),
+            (native::WGPUComponentSwizzle_G, wgt::ComponentSwizzle::G),
+            (native::WGPUComponentSwizzle_B, wgt::ComponentSwizzle::B),
+            (native::WGPUComponentSwizzle_A, wgt::ComponentSwizzle::A),
+        ] {
+            swizzle.r = native_value;
+            swizzle.g = native_value;
+            swizzle.b = native_value;
+            swizzle.a = native_value;
+            assert_eq!(
+                map_texture_component_swizzle(&swizzle),
+                wgt::TextureComponentSwizzle {
+                    r: wgt_value,
+                    g: wgt_value,
+                    b: wgt_value,
+                    a: wgt_value,
+                },
+                "every channel set to {native_value}"
+            );
+        }
+        // Every component Undefined: the identity swizzle.
+        assert_eq!(
+            map_texture_component_swizzle(&native::WGPUTextureComponentSwizzle {
+                r: native::WGPUComponentSwizzle_Undefined,
+                g: native::WGPUComponentSwizzle_Undefined,
+                b: native::WGPUComponentSwizzle_Undefined,
+                a: native::WGPUComponentSwizzle_Undefined,
+            }),
+            wgt::TextureComponentSwizzle::default()
+        );
+    }
+
+    #[test]
+    fn to_native_texture_view_dimension_covers_every_variant() {
+        for (wgt_value, native_value) in [
+            (wgt::TextureViewDimension::D1, native::WGPUTextureViewDimension_1D),
+            (wgt::TextureViewDimension::D2, native::WGPUTextureViewDimension_2D),
+            (
+                wgt::TextureViewDimension::D2Array,
+                native::WGPUTextureViewDimension_2DArray,
+            ),
+            (wgt::TextureViewDimension::Cube, native::WGPUTextureViewDimension_Cube),
+            (
+                wgt::TextureViewDimension::CubeArray,
+                native::WGPUTextureViewDimension_CubeArray,
+            ),
+            (wgt::TextureViewDimension::D3, native::WGPUTextureViewDimension_3D),
+        ] {
+            assert_eq!(to_native_texture_view_dimension(wgt_value), native_value);
+        }
     }
 }

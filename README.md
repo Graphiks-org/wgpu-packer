@@ -13,9 +13,9 @@ The archive name is `wgpu-<WGPU_VERSION>.<PACKER_VERSION>-<kotlinTarget>-<linkag
 
 | What changed | Counter | Example |
 |---|---|---|
-| wgpu crates (`wgpu-core`, `wgpu-hal`, `naga`) | `WGPU_VERSION` + reset `PACKER_VERSION=0` | `30.0.1.0` → `30.0.2.0` |
-| `webgpu.h` revision (ABI) | edit `WEBGPU_HEADERS_REVISION` + reset `PACKER_VERSION=0` | `30.0.1.0` → `30.0.1.0` (new `headersRevision`) |
-| Bug in this packer's Rust (`ffi/`, `scripts/`, `targets/`) | `PACKER_VERSION` +1 | `30.0.1.0` → `30.0.1.1` |
+| wgpu crates (`wgpu-core`, `wgpu-hal`, `naga`) | `WGPU_VERSION` + reset `PACKER_VERSION=0` | `30.0.2.0` → `31.0.1.0` |
+| `webgpu.h` revision (ABI) | edit `WEBGPU_HEADERS_REVISION` + reset `PACKER_VERSION=0` | `31.0.1.0` → `31.0.1.0` (new `headersRevision`) |
+| Bug in this packer's Rust (`ffi/`, `scripts/`, `targets/`) | `PACKER_VERSION` +1 | `31.0.1.0` → `31.0.1.1` |
 
 To republish after a fix: increment `PACKER_VERSION` in `wgpu-pin.env`, push
 a tag `v<WGPU_VERSION>.<PACKER_VERSION>`. **Never reuse an existing tag**: a
@@ -61,7 +61,7 @@ triples.
 
 ```bash
 bash scripts/build-target.sh macosArm64
-bash scripts/package.sh macosArm64 static  # -> dist/wgpu-30.0.2.2-macosArm64-static.tar.gz
+bash scripts/package.sh macosArm64 static  # -> dist/wgpu-31.0.1.0-macosArm64-static.tar.gz
 ```
 
 Android targets require `NDK_HOME` pointing at NDK 28 or newer: NDK 28 is
