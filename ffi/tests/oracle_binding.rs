@@ -3803,10 +3803,21 @@ fn compute_subgroup_size_transitions_and_metal_buffer_smoke() {
             assert!(!native.is_null(), "a MTLBuffer on the Metal backend");
         }
         let _ = native;
+        // A null buffer: NULL, without abort. A Metal build reads the handle,
+        // so the call is refused (one contained panic); elsewhere the entry
+        // point answers NULL without reading it.
         let (refused, panics) =
             contained_panics(|| wgpu_packer::wgpuBufferGetNativeMetalBuffer(std::ptr::null()));
         assert!(refused.is_null());
-        assert_eq!(panics.len(), 1, "a null buffer is refused, not dereferenced");
+        let reads_handle = cfg!(all(
+            any(target_os = "macos", target_os = "ios"),
+            feature = "metal"
+        ));
+        assert_eq!(
+            panics.len(),
+            usize::from(reads_handle),
+            "a null buffer is refused where the handle is read"
+        );
 
         wgpu_packer::wgpuTextureViewRelease(view);
         wgpu_packer::wgpuTextureRelease(texture);

@@ -3521,12 +3521,13 @@ mod tests {
     /// wgpu 31 downlevel flags: the two new bits are wgpu-types' own.
     #[test]
     fn downlevel_flags_31_bits_match_wgpu_types() {
+        // The C enum type is u32 or i32 depending on the target: compare as u32.
         assert_eq!(
-            native::WGPUNativeDownlevelFlags_LinearInterpolation,
+            native::WGPUNativeDownlevelFlags_LinearInterpolation as u32,
             wgt::DownlevelFlags::LINEAR_INTERPOLATION.bits()
         );
         assert_eq!(
-            native::WGPUNativeDownlevelFlags_ArbitraryBindingViewDimensions,
+            native::WGPUNativeDownlevelFlags_ArbitraryBindingViewDimensions as u32,
             wgt::DownlevelFlags::ARBITRARY_BINDING_VIEW_DIMENSIONS.bits()
         );
     }

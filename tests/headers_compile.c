@@ -3,6 +3,7 @@
 #include "wgpu.h"
 
 #include <stddef.h> /* offsetof */
+#include <string.h> /* memset */
 
 /* WGPUFormatCapabilities is a chain node (an embedded WGPUChainedStruct at
  * offset 0, not a pointer to an undefined type): a negative array size
@@ -53,12 +54,13 @@ void wgpu_headers_compile_probe(void) {
     WGPUNativeLimits native_limits = WGPU_NATIVE_LIMITS_INIT;
     native_limits.maxBindingArrayAccelerationStructureElementsPerShaderStage = 16;
     WGPUInternalCounters counters;
+    memset(&counters, 0, sizeof counters);
     counters.IndirectCommandBufferMemory = 0;
     (void)native_limits; (void)counters;
 
     /* The surface color-space capabilities chain and the damage rectangles. */
     WGPUSurfaceCapabilitiesColorSpaces color_spaces = WGPU_SURFACE_CAPABILITIES_COLOR_SPACES_INIT;
-    WGPUSurfaceCapabilities surface_caps;
+    WGPUSurfaceCapabilities surface_caps = WGPU_SURFACE_CAPABILITIES_INIT;
     surface_caps.nextInChain = &color_spaces.chain;
     color_spaces.formatCapabilities = NULL;
     color_spaces.formatCapabilityCount = 0;
@@ -78,7 +80,7 @@ void wgpu_headers_compile_probe(void) {
     dx12_options.chain.next = &vulkan_options.chain;
     dx12_options.chain.sType = (WGPUSType)WGPUSType_Dx12BackendOptionsExtras;
     dx12_options.agilitySdk = NULL;
-    WGPUInstanceDescriptor instance_desc;
+    WGPUInstanceDescriptor instance_desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     instance_desc.nextInChain = &dx12_options.chain;
     (void)instance_desc;
 
