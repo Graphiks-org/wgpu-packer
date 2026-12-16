@@ -101,23 +101,28 @@ void wgpu_headers_compile_probe(void) {
     (void)reorder;
     (void)wgpuQueueCompactBlas(NULL, NULL);
 
-    /* The ray-tracing pipeline and pass encoder. */
+    /* The ray-tracing pipeline and pass encoder. The header's INIT macros
+     * are brace initializers without C99 (MSVC's default C mode): they are
+     * only valid in a declaration, so the leaf values are declared, then
+     * assigned. */
+    WGPUComputeState stage = WGPU_COMPUTE_STATE_INIT;
+    WGPUStringView no_label = WGPU_STRING_VIEW_INIT;
     WGPURayTracingIntersectionDescriptor intersection;
-    intersection.closestHit = WGPU_COMPUTE_STATE_INIT;
+    intersection.closestHit = stage;
     intersection.anyHit = NULL;
     WGPURayTracingPipelineDescriptor rt_desc;
     rt_desc.nextInChain = NULL;
-    rt_desc.label = WGPU_STRING_VIEW_INIT;
+    rt_desc.label = no_label;
     rt_desc.layout = NULL;
-    rt_desc.rayGeneration = WGPU_COMPUTE_STATE_INIT;
-    rt_desc.miss = WGPU_COMPUTE_STATE_INIT;
+    rt_desc.rayGeneration = stage;
+    rt_desc.miss = stage;
     rt_desc.intersections = &intersection;
     rt_desc.intersectionCount = 1;
     rt_desc.maxRecursionDepth = 1;
     rt_desc.cache = NULL;
     WGPURayTracingPassDescriptor rt_pass_desc;
     rt_pass_desc.nextInChain = NULL;
-    rt_pass_desc.label = WGPU_STRING_VIEW_INIT;
+    rt_pass_desc.label = no_label;
     (void)wgpuDeviceCreateRayTracingPipeline(NULL, &rt_desc);
     (void)wgpuRayTracingPipelineGetBindGroupLayout(NULL, 0);
     (void)wgpuRayTracingPipelineAddRef(NULL);
@@ -128,9 +133,9 @@ void wgpu_headers_compile_probe(void) {
     (void)wgpuRayTracingPassEncoderSetImmediates(NULL, 0, NULL, 0);
     (void)wgpuRayTracingPassEncoderTraceRays(NULL, 1, 1, 1);
     (void)wgpuRayTracingPassEncoderTraceRaysIndirect(NULL, NULL, 0);
-    (void)wgpuRayTracingPassEncoderPushDebugGroup(NULL, WGPU_STRING_VIEW_INIT);
+    (void)wgpuRayTracingPassEncoderPushDebugGroup(NULL, no_label);
     (void)wgpuRayTracingPassEncoderPopDebugGroup(NULL);
-    (void)wgpuRayTracingPassEncoderInsertDebugMarker(NULL, WGPU_STRING_VIEW_INIT);
+    (void)wgpuRayTracingPassEncoderInsertDebugMarker(NULL, no_label);
     (void)wgpuRayTracingPassEncoderEnd(NULL);
     (void)wgpuRayTracingPassEncoderAddRef(NULL);
     (void)wgpuRayTracingPassEncoderRelease(NULL);
