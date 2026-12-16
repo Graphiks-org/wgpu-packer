@@ -291,6 +291,13 @@ Standard webgpu.h capabilities wired from wgpu 31 (no header change):
 - A vertex or index binding of size 0 is valid on a render pass and on a
   render bundle encoder: wgpu-core relocates it to the end of the
   buffer.
+- A size of 0 is relayed as is elsewhere too, and the engine decides:
+  `wgpuCommandEncoderClearBuffer` clears nothing (a valid empty range;
+  `WGPU_WHOLE_SIZE` clears to the end of the buffer), and a buffer binding
+  of size 0 in a bind group entry is reported by wgpu-core
+  (`BindingZeroSize`: a buffer binding cannot be empty) through the error
+  handler. Neither is refused packer-side any more (it used to be a
+  dropped call, and a NULL bind group without any reported error).
 - `WGPUErrorFilter_Internal` / `WGPUErrorType_Internal`: internal
   engine errors have their own filter and scope.
 - The WGSL language feature queries (`wgpuInstanceGetWGSLLanguageFeatures`,

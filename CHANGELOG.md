@@ -43,6 +43,7 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Fixed
 
+- `wgpuCommandEncoderClearBuffer` and the buffer bindings of a bind group entry no longer refuse a size of 0 packer-side (a dropped call, and a NULL bind group without any reported error): the size is relayed to wgpu-core, which treats it as a valid empty clear, or reports `BindingZeroSize` for a binding through the error handler.
 - `WGPUFormatCapabilities` declares an embedded `WGPUChainedStruct chain` instead of a pointer to an undefined `WGPUChainedStructOut`: `wgpu.h` compiles on its own and the OUT-chain of `wgpuAdapterGetFormatCapabilities` is usable (`tests/headers_compile.c` fails the build if the shape comes back).
 - A `WGPUNativeLimits` chain that sets only `maxMultiviewViewCount` no longer pushes the 13 mesh-shader limits to `WGPU_LIMIT_U32_UNDEFINED` (the device request was rejected): every native limit is read on its own, the 7 ray tracing limits included.
 - Render bundle encoding errors are now reported to the device error sink instead of being silently swallowed by `wgpu-core 30`'s removed `bundle_ffi` wrappers.

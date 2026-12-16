@@ -3927,6 +3927,135 @@ fn descriptor_validation_and_external_init_smoke() {
     }
 }
 
+/// A clear whose size is 0 is a valid empty range: nothing happens, nothing
+/// is reported, on the encoder and on the GPU. The command is relayed and
+/// validated: an unaligned offset is one validation error at finish. The
+/// WGPU_WHOLE_SIZE sentinel clears to the end of the buffer.
+#[test]
+fn clear_buffer_zero_size_is_an_empty_range() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+        bdesc.size = 16;
+        bdesc.usage = WGPUBufferUsage_CopyDst;
+        let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+        assert!(!buffer.is_null(), "{}", errors.describe());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+
+        let record = |offset: u64, size: u64| {
+            let encoder = wgpu_packer::wgpuDeviceCreateCommandEncoder(device, None);
+            wgpu_packer::wgpuCommandEncoderClearBuffer(encoder, buffer, offset, size);
+            let commands = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+            wgpu_packer::wgpuCommandEncoderRelease(encoder);
+            commands
+        };
+
+        // The empty range, then the whole buffer: clean, and executed.
+        for size in [0, wgpu_packer::conv::WGPU_WHOLE_SIZE] {
+            let commands = without_contained_panics(|| record(0, size));
+            assert!(!commands.is_null(), "{}", errors.describe());
+            assert_eq!(errors.count(), 0, "size {size}: {}", errors.describe());
+            let submits = [commands];
+            wgpu_packer::wgpuQueueSubmit(queue, submits.len(), submits.as_ptr());
+            wgpu_packer::wgpuDevicePoll(device, true, None);
+            assert_eq!(errors.count(), 0, "size {size}, submitted: {}", errors.describe());
+            wgpu_packer::wgpuCommandBufferRelease(commands);
+        }
+
+        // Control: the command is validated — an unaligned offset is one
+        // error, at finish.
+        let commands = without_contained_panics(|| record(2, 0));
+        assert_eq!(errors.count(), 1, "exactly one error, at finish: {}", errors.describe());
+        assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
+        if !commands.is_null() {
+            wgpu_packer::wgpuCommandBufferRelease(commands);
+        }
+
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuBufferRelease(buffer);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A buffer binding of size 0 in a bind group entry is not refused by the
+/// packer: wgpu-core reports it (BindingZeroSize) through the error
+/// handler. The WGPU_WHOLE_SIZE sentinel binds the rest of the buffer.
+#[test]
+fn zero_size_buffer_binding_is_reported_by_the_engine() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null(), "requestDevice must succeed");
+
+        let mut bdesc = zeroed::<WGPUBufferDescriptor>();
+        bdesc.size = 16;
+        bdesc.usage = WGPUBufferUsage_Uniform;
+        let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&bdesc));
+        assert!(!buffer.is_null(), "{}", errors.describe());
+
+        // One uniform buffer binding with the header defaults.
+        let mut lentry = zeroed::<WGPUBindGroupLayoutEntry>();
+        lentry.binding = 0;
+        lentry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+        lentry.buffer.type_ = WGPUBufferBindingType_Undefined;
+        let mut ldesc = zeroed::<WGPUBindGroupLayoutDescriptor>();
+        ldesc.entries = &lentry;
+        ldesc.entryCount = 1;
+        let layout = wgpu_packer::wgpuDeviceCreateBindGroupLayout(device, Some(&ldesc));
+        assert!(!layout.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        let bind = |size: u64| {
+            let mut bentry = zeroed::<WGPUBindGroupEntry>();
+            bentry.binding = 0;
+            bentry.buffer = buffer;
+            bentry.size = size;
+            let mut bdesc = zeroed::<WGPUBindGroupDescriptor>();
+            bdesc.layout = layout;
+            bdesc.entries = &bentry;
+            bdesc.entryCount = 1;
+            wgpu_packer::wgpuDeviceCreateBindGroup(device, Some(&bdesc))
+        };
+
+        // Size 0: reported by the engine, not refused packer-side.
+        let bind_group = without_contained_panics(|| bind(0));
+        assert_eq!(errors.count(), 1, "{}", errors.describe());
+        assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
+        if !bind_group.is_null() {
+            wgpu_packer::wgpuBindGroupRelease(bind_group);
+        }
+
+        // The rest of the buffer: a valid binding.
+        let bind_group = bind(wgpu_packer::conv::WGPU_WHOLE_SIZE);
+        assert!(!bind_group.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 1, "nothing more: {}", errors.describe());
+        wgpu_packer::wgpuBindGroupRelease(bind_group);
+
+        wgpu_packer::wgpuBindGroupLayoutRelease(layout);
+        wgpu_packer::wgpuBufferRelease(buffer);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
 /// Final review: smoke the phase 2-3 entry points end to end on a real
 /// adapter — coherent answers, no abort, whatever the support level.
 #[test]

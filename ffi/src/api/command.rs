@@ -240,15 +240,9 @@ pub unsafe extern "C" fn wgpuCommandEncoderClearBuffer(
         let command_encoder = command_encoder.as_ref().expect("invalid command encoder");
         let buffer = buffer.as_ref().expect("invalid buffer").inner.clone();
 
-        command_encoder.inner.clear_buffer(
-            buffer,
-            offset,
-            match size {
-                0 => panic!("invalid size"),
-                conv::WGPU_WHOLE_SIZE => None,
-                _ => Some(size),
-            },
-        );
+        command_encoder
+            .inner
+            .clear_buffer(buffer, offset, conv::map_whole_size(size));
         },
     )
 }

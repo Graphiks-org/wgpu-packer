@@ -1943,6 +1943,19 @@ pub fn to_native_composite_alpha_mode(
     }
 }
 
+/// webgpu.h WGPU_WHOLE_SIZE selects "to the end of the buffer" (None for
+/// wgpu-core); any other size goes as is, 0 included: an empty range,
+/// which the engine accepts for a clear and reports for a buffer binding
+/// (BindingZeroSize). The packer does not refuse it.
+#[inline]
+pub fn map_whole_size(size: u64) -> Option<u64> {
+    if size == WGPU_WHOLE_SIZE {
+        None
+    } else {
+        Some(size)
+    }
+}
+
 #[inline]
 pub fn map_bind_group_entry<'a>(
     entry: &'a native::WGPUBindGroupEntry,
@@ -1991,11 +2004,7 @@ pub fn map_bind_group_entry<'a>(
                 wgc::binding_model::BufferBinding {
                     buffer: buffer.inner.clone(),
                     offset: entry.offset,
-                    size: match entry.size {
-                        0 => panic!("invalid size"),
-                        WGPU_WHOLE_SIZE => None,
-                        _ => Some(entry.size),
-                    },
+                    size: map_whole_size(entry.size),
                 },
             ),
         };
@@ -3352,6 +3361,17 @@ mod tests {
             map_bind_group_layout_entry(&entry, None, None, Some(&layout)).count,
             std::num::NonZeroU32::new(2)
         );
+    }
+
+    /// webgpu.h WGPU_WHOLE_SIZE selects "to the end of the buffer" (None for
+    /// wgpu-core); any other size goes as is, 0 included: an empty range,
+    /// which the engine accepts for a clear and reports for a buffer
+    /// binding (BindingZeroSize). The packer does not refuse it.
+    #[test]
+    fn whole_size_and_zero_are_relayed_as_is() {
+        assert_eq!(map_whole_size(0), Some(0));
+        assert_eq!(map_whole_size(64), Some(64));
+        assert_eq!(map_whole_size(WGPU_WHOLE_SIZE), None);
     }
 
     #[test]
