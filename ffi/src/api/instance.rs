@@ -62,6 +62,7 @@ pub unsafe extern "C" fn wgpuCreateInstance(
             instance: wgc::instance::Instance::new("wgpu", instance_desc, None),
             timed_wait_any,
             destroyed_devices: Mutex::default(),
+            enumeration_snapshots: Default::default(),
         }))
         },
     )
@@ -370,7 +371,7 @@ pub unsafe extern "C" fn wgpuInstanceCreateSurface(
         Arc::into_raw(Arc::new(WGPUSurfaceImpl {
             inner: surface,
             data: Mutex::default(),
-            has_surface_presented: Arc::default(),
+            frames: Arc::default(),
         }))
         },
     )
@@ -625,16 +626,36 @@ pub unsafe extern "C" fn wgpuInstanceEnumerateAdapters(
         Arc::increment_strong_count(instance);
         let instance_arc = Arc::from_raw(instance as *const WGPUInstanceImpl);
 
-        let inputs = match options {
-            Some(options) => {
-                map_instance_backend_flags(options.backends as native::WGPUInstanceBackend)
-            }
-            None => wgt::Backends::all(),
+        let backends = match options {
+            Some(options) => options.backends as native::WGPUInstanceBackend,
+            None => native::WGPUInstanceBackend_All,
         };
+        let inputs = map_instance_backend_flags(backends);
 
-        let result = instance_ref
-            .instance
-            .enumerate_adapters(inputs, false /* apply_limit_buckets */);
+        // The two-call protocol (count with a null array, then fill an
+        // array of that size) is served by ONE enumeration: the counting
+        // call keeps its result for the filling call that follows on the
+        // same thread, so the fill never writes more adapters than the
+        // count announced. A filling call without a snapshot (the caller
+        // skipped the count, or counted on another thread) enumerates live.
+        let result = if adapters.is_null() {
+            let result = instance_ref
+                .instance
+                .enumerate_adapters(inputs, false /* apply_limit_buckets */);
+            instance_ref
+                .enumeration_snapshots
+                .store(backends, result.clone());
+            result
+        } else {
+            instance_ref
+                .enumeration_snapshots
+                .take(backends)
+                .unwrap_or_else(|| {
+                    instance_ref
+                        .instance
+                        .enumerate_adapters(inputs, false /* apply_limit_buckets */)
+                })
+        };
         let count = result.len();
 
         if !adapters.is_null() {

@@ -393,9 +393,9 @@ pub unsafe extern "C" fn wgpuCommandEncoderFinish(
         std::ptr::null(),
         || {
 
+        // wgpu-core tracks the finished encoder itself: a later pass or a
+        // second finish is one of its EncoderStateError, routed to the sink.
         let command_encoder = command_encoder.as_ref().expect("invalid command encoder");
-        command_encoder.open.store(false, atomic::Ordering::SeqCst);
-
         let desc = match descriptor {
             Some(descriptor) => wgt::CommandBufferDescriptor {
                 label: string_view_into_label(descriptor.label),

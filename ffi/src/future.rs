@@ -258,20 +258,85 @@ pub(crate) fn take_ready_payloads(ids: &[u64]) -> Vec<(u64, Payload)> {
     out
 }
 
+/// Hand-off of a completion to the call that registered the future.
+///
+/// wgpu-core may complete an operation on another thread as soon as it is
+/// registered — before the registering call returns (a device poll runs the
+/// pending mappings) — and the C callback must not run inside that call's
+/// guarded engine section. The "call still in progress" flag and the held
+/// payload live under ONE mutex: either the completion sees the call in
+/// progress and leaves its payload to the caller, or it sees the call over
+/// and completes the future itself. Checked apart (the flag read, then the
+/// payload stored), a completion could hold a payload the caller had
+/// already looked for: a future that never completes.
+pub(crate) struct CallHandoff {
+    state: Mutex<CallHandoffState>,
+}
+
+#[derive(Default)]
+struct CallHandoffState {
+    in_call: bool,
+    held: Option<Payload>,
+}
+
+impl CallHandoff {
+    /// A hand-off for a call that has not returned yet.
+    pub(crate) fn new() -> Self {
+        CallHandoff {
+            state: Mutex::new(CallHandoffState {
+                in_call: true,
+                held: None,
+            }),
+        }
+    }
+
+    /// Completion side, any thread: runs `complete` with the payload, unless
+    /// the registering call has not returned yet — then the caller gets the
+    /// payload from `release`.
+    pub(crate) fn complete_with(&self, complete: impl FnOnce(Payload), payload: Payload) {
+        let mut payload = Some(payload);
+        {
+            let mut state = self.state.lock();
+            if state.in_call {
+                state.held = payload.take();
+            }
+        }
+        // Not under the lock: completing fires the callback.
+        if let Some(payload) = payload {
+            complete(payload);
+        }
+    }
+
+    /// Caller side, once the call returned: ends the call and takes the
+    /// completion that arrived meanwhile, if any.
+    pub(crate) fn release(&self) -> Option<Payload> {
+        let mut state = self.state.lock();
+        state.in_call = false;
+        state.held.take()
+    }
+}
+
 /// Instance destruction: silently cancels the undelivered callbacks
 /// (webgpu.h: callbacks may be cancelled at destruction). The
 /// `OwnedHandle` guards of the dropped payloads release their handles.
 pub(crate) fn purge(instance: &Arc<wgc::instance::Instance>) {
     let owner = owner_of(instance);
-    let mut map = registry().lock();
-    let owned: Vec<u64> = map
-        .iter()
-        .filter(|(_, entry)| entry.owner == owner)
-        .map(|(id, _)| *id)
-        .collect();
-    for id in owned {
-        map.remove(&id);
-    }
+    // The payloads are dropped OUTSIDE the registry lock: a payload drop
+    // runs arbitrary code (a handle's last release), and a callback
+    // completed from there must be able to take the lock.
+    let removed: Vec<FutureEntry> = {
+        let mut map = registry().lock();
+        let owned: Vec<u64> = map
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .map(|(id, _)| *id)
+            .collect();
+        owned
+            .into_iter()
+            .filter_map(|id| map.remove(&id))
+            .collect()
+    };
+    drop(removed);
 }
 
 /// Guards a C handle passed with ownership to the callback; frees the Arc if the
@@ -298,6 +363,90 @@ impl<T> Drop for OwnedHandle<T> {
             // Cancellation without delivery: the handle was never transferred
             // to the callback, the Arc returns to the ownership of the packer.
             drop(unsafe { Arc::from_raw(handle) });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A payload that records its own firing.
+    fn payload(fired: &Arc<AtomicUsize>) -> Payload {
+        let fired = Arc::clone(fired);
+        Box::new(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    /// The usual order: the call returns, the completion arrives later and
+    /// completes the future itself.
+    #[test]
+    fn completion_after_the_call_completes_itself() {
+        let handoff = CallHandoff::new();
+        assert!(handoff.release().is_none(), "nothing arrived meanwhile");
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        handoff.complete_with(|payload| payload(), payload(&fired));
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "completed on the spot");
+        assert!(handoff.release().is_none());
+    }
+
+    /// A completion that arrives before the call returned is held, then
+    /// handed to the caller by `release` — it is neither lost nor fired
+    /// twice.
+    #[test]
+    fn completion_during_the_call_is_handed_to_the_caller() {
+        let handoff = CallHandoff::new();
+        let fired = Arc::new(AtomicUsize::new(0));
+        handoff.complete_with(|payload| payload(), payload(&fired));
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "nothing fires while the call is in progress"
+        );
+
+        let held = handoff.release().expect("the completion is handed over");
+        assert_eq!(fired.load(Ordering::SeqCst), 0, "release does not fire it");
+        held();
+        assert_eq!(fired.load(Ordering::SeqCst), 1, "fired exactly once");
+    }
+
+    /// Whatever the order of the two sides, every completion is fired
+    /// exactly once: the loser of the lock never leaves a payload behind.
+    #[test]
+    fn every_completion_is_fired_exactly_once_whatever_the_order() {
+        for release_first in [true, false, true, false] {
+            let handoff = Arc::new(CallHandoff::new());
+            let fired = Arc::new(AtomicUsize::new(0));
+            let completions = Arc::new(AtomicUsize::new(0));
+
+            let handoff_in_callback = Arc::clone(&handoff);
+            let fired_in_callback = Arc::clone(&fired);
+            let completions_in_callback = Arc::clone(&completions);
+            let callback = std::thread::spawn(move || {
+                handoff_in_callback.complete_with(|payload| payload(), payload(&fired_in_callback));
+                completions_in_callback.fetch_add(1, Ordering::SeqCst);
+            });
+            if release_first {
+                if let Some(held) = handoff.release() {
+                    held();
+                }
+            }
+            callback.join().unwrap();
+            if !release_first {
+                if let Some(held) = handoff.release() {
+                    held();
+                }
+            }
+            assert_eq!(
+                fired.load(Ordering::SeqCst),
+                1,
+                "release first: {release_first}"
+            );
+            assert_eq!(completions.load(Ordering::SeqCst), 1);
+            assert!(handoff.release().is_none(), "nothing stays behind");
         }
     }
 }

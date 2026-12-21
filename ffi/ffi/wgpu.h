@@ -10,6 +10,25 @@
 
 #include "webgpu.h"
 
+/*
+ * Callback ownership of the device handle (webgpu.h gives both callbacks
+ * the same signature; their conventions differ):
+ *
+ * - WGPUDeviceLostCallback: the `device` argument points to a slot that
+ *   holds a reference the callback OWNS. Release it with wgpuDeviceRelease
+ *   once it is done with it (the shim hands over one strong reference and
+ *   keeps none).
+ *
+ * - WGPUUncapturedErrorCallback: the `device` argument points to a slot
+ *   that holds a BORROWED reference, valid for the duration of the call
+ *   only. Do not release it; add a reference (wgpuDeviceAddRef) to keep the
+ *   device beyond the callback.
+ *
+ * A device that is already released when an uncaptured error is raised
+ * reports nothing to the callback: there is no handle left to hand over,
+ * and the error is logged instead.
+ */
+
 typedef enum WGPUNativeSType
 {
     // Start at 0003 since that's allocated range for wgpu-native
@@ -1051,8 +1070,17 @@ typedef enum WGPUNativeQueryType
     WGPUNativeQueryType_Force32 = 0x7FFFFFFF
 } WGPUNativeQueryType WGPU_ENUM_ATTRIBUTE;
 
+/**
+ * Maximum shader model version that DXC should target (instance extras'
+ * dxcMaxShaderModel). A value forces a ceiling: the DX12 adapter then only
+ * exposes the features that shader model supports. WGPUDxcMaxShaderModel_V6_0
+ * (zero) and any value outside the enumerators leave the choice to wgpu: the
+ * maximum of the DXC compiler in use. An instance extras zero-initialized is
+ * therefore not capped.
+ */
 typedef enum WGPUDxcMaxShaderModel
 {
+    /** No ceiling: the compiler's own maximum. */
     WGPUDxcMaxShaderModel_V6_0 = 0x00000000,
     /** Shader Model 6.1 */
     WGPUDxcMaxShaderModel_V6_1 = 0x00000001,
@@ -1068,6 +1096,10 @@ typedef enum WGPUDxcMaxShaderModel
     WGPUDxcMaxShaderModel_V6_6 = 0x00000006,
     /** Shader Model 6.7 */
     WGPUDxcMaxShaderModel_V6_7 = 0x00000007,
+    /** Shader Model 6.8 */
+    WGPUDxcMaxShaderModel_V6_8 = 0x00000008,
+    /** Shader Model 6.9 */
+    WGPUDxcMaxShaderModel_V6_9 = 0x00000009,
     WGPUDxcMaxShaderModel_Force32 = 0x7FFFFFFF
 } WGPUDxcMaxShaderModel;
 
@@ -1662,6 +1694,18 @@ extern "C"
 
     WGPUStatus wgpuAdapterGetFormatCapabilities(WGPUAdapter adapter, WGPUTextureFormat format, WGPUDawnFormatCapabilities * capabilities);
     WGPUInstance wgpuAdapterGetInstance(WGPUAdapter adapter);
+
+    /**
+     * Enumerates the adapters of the instance, in two calls: first with
+     * `adapters == NULL`, which returns their count; then with an array of
+     * that size, which is filled and returns the number written. The two
+     * calls are served by one enumeration: whatever happens to the machine
+     * in between (a plugged GPU, a restarted driver), the second call never
+     * writes more adapters than the first announced. Every adapter returned
+     * must be released with wgpuAdapterRelease. A filling call that did not
+     * follow a counting call on the same thread enumerates live, and the
+     * size of the array is then the caller's own contract.
+     */
     size_t wgpuInstanceEnumerateAdapters(WGPUInstance instance, WGPU_NULLABLE WGPUInstanceEnumerateAdapterOptions const *options, WGPUAdapter *adapters);
 
     WGPUSubmissionIndex wgpuQueueSubmitForIndex(WGPUQueue queue, size_t commandCount, WGPUCommandBuffer const *commands);
@@ -2586,18 +2630,40 @@ WGPU_EXPORT void wgpuTlasAddRef(WGPUTlas tlas) WGPU_FUNCTION_ATTRIBUTE;
 WGPU_EXPORT void wgpuTlasRelease(WGPUTlas tlas) WGPU_FUNCTION_ATTRIBUTE;
 
 WGPU_EXPORT void wgpuCommandEncoderBuildAccelerationStructures(WGPUCommandEncoder commandEncoder, WGPUBlasBuildEntry const * blasEntries, size_t blasEntryCount, WGPUTlasPackage const * tlasPackages, size_t tlasPackageCount) WGPU_FUNCTION_ATTRIBUTE;
+
+/**
+ * Records nothing, and is kept for the C ABI only. wgpu tracks the builds
+ * of @ref wgpuCommandEncoderBuildAccelerationStructures itself. The mark
+ * only serves builds encoded through the raw HAL encoder, which this packer
+ * does not expose; forwarded, it would make wgpu panic on an encoder that
+ * received any regular command. A warning says so once.
+ */
 WGPU_EXPORT void wgpuCommandEncoderMarkAccelerationStructuresBuilt(WGPUCommandEncoder commandEncoder, WGPUBlas const * blas, size_t blasCount, WGPUTlas const * tlas, size_t tlasCount) WGPU_FUNCTION_ATTRIBUTE;
 
 /**
- * Asks the driver for the compacted size. The submission index is
- * returned (0 on error); the callback fires when the size is known.
+ * Asks the driver for the compacted size of a built BLAS that allows
+ * compaction (@ref WGPUNativeAsFlags_AllowCompaction). The callback fires
+ * once the size is known, with ok = 1; the BLAS is then ready for
+ * compaction (@ref wgpuBlasReadyForCompaction). The return value is the
+ * submission the query waits for: 0 also when the build is already complete
+ * ("no wait is necessary"), so the callback — not the return value — tells
+ * acceptance from a refusal. A refused query (BLAS not built, compaction
+ * not allowed, already asked...) returns 0, calls the callback with ok = 0
+ * and reports its cause to the device error handler exactly once.
  */
 WGPU_EXPORT uint64_t wgpuBlasPrepareCompactAsync(WGPUBlas blas, WGPU_NULLABLE void (*callback)(WGPUBool ok, WGPU_NULLABLE void * userdata1, WGPU_NULLABLE void * userdata2), WGPU_NULLABLE void * userdata1, WGPU_NULLABLE void * userdata2) WGPU_FUNCTION_ATTRIBUTE;
 
+/** Whether the compacted size is known. 0 when it is not, or when the BLAS is no longer valid (the cause goes to the device error handler). */
 WGPU_EXPORT WGPUBool wgpuBlasReadyForCompaction(WGPUBlas blas) WGPU_FUNCTION_ATTRIBUTE;
 
-/** The NOOP backend bit: request a deterministic headless adapter. */
-static const WGPUInstanceBackend WGPUInstanceBackend_Noop = 0x0003000E;
+/**
+ * The NOOP backend bit: requests wgpu's stub backend alongside the other
+ * backends of the mask. It only answers on a build that compiles wgpu-core's
+ * `noop` backend in and enables its backend option; this packer does neither,
+ * so no adapter answers to it today. The bit is its own (1 << 6): it shares
+ * none with @ref WGPUInstanceBackend_GL, _Metal or _DX12.
+ */
+static const WGPUInstanceBackend WGPUInstanceBackend_Noop = 1 << 6;
 
 /**
  * wgpu-types' DownlevelFlags, bit for bit (28 bits): what the adapter

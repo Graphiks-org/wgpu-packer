@@ -147,6 +147,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateBuffer(
                         native::WGPUBufferMapState_Unmapped
                     },
                 )),
+                mapping_gate: Arc::default(),
             },
         }))
         },
@@ -176,7 +177,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateCommandEncoder(
         Arc::into_raw(Arc::new(WGPUCommandEncoderImpl {
             inner: command_encoder,
             error_sink: device.error_sink.clone(),
-            open: atomic::AtomicBool::new(true),
         }))
         },
     )
@@ -289,6 +289,12 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipelineAsync(
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
+        // The descriptor is mapped BEFORE the future exists: a descriptor
+        // the mapping refuses (an unknown enum value) returns the null
+        // future and leaves no pending future behind.
+        let desc = map_compute_pipeline_descriptor(descriptor);
+        let label = desc.label.clone();
+
         // wgpu-core has no async creation: mapping and creation are synchronous
         // (the C chains do not outlive the call), the future completes before
         // the return — the callback is delivered according to the mode (AllowSpontaneous →
@@ -299,8 +305,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipelineAsync(
             crate::future::Source::Cpu,
         );
 
-        let desc = map_compute_pipeline_descriptor(descriptor);
-        let label = desc.label.clone();
         let result = device.inner.create_compute_pipeline_or_error(desc);
         match result {
             Ok(compute_pipeline) => {
@@ -688,6 +692,11 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipelineAsync(
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
+        // The descriptor is mapped BEFORE the future exists (cf.
+        // wgpuDeviceCreateComputePipelineAsync).
+        let desc = map_render_pipeline_descriptor(descriptor);
+        let label = desc.label.clone();
+
         // wgpu-core has no async creation (cf. wgpuDeviceCreateComputePipelineAsync).
         let future_id = crate::future::register(
             &device.adapter.instance.instance,
@@ -695,8 +704,6 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipelineAsync(
             crate::future::Source::Cpu,
         );
 
-        let desc = map_render_pipeline_descriptor(descriptor);
-        let label = desc.label.clone();
         let result = device.inner.create_render_pipeline_or_error(desc);
         match result {
             Ok(render_pipeline) => {
@@ -1033,8 +1040,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateTexture(
 
         Arc::into_raw(Arc::new(WGPUTextureImpl {
             inner: texture,
-            surface: None,
-            has_surface_presented: Arc::default(),
+            frame: None,
             data: TextureData {
                 usage: descriptor.usage,
                 dimension: descriptor.dimension,
@@ -1228,11 +1234,11 @@ pub unsafe extern "C" fn wgpuDeviceGetLostFuture(device: native::WGPUDevice) -> 
         // Mode of the deviceLostCallbackInfo: the one of the future created below.
         let mode = device.error_sink.lock().device_lost_mode;
 
-        // Future created lazily, stable id afterwards. Loss is always
-        // routed by the sink (error.rs) which registers the future on the first
-        // report: here, this branch is only a safeguard — the future
-        // resolves empty so as not to block a wait, WITHOUT firing the callback
-        // again (the loss event is delivered only once).
+        // Future created lazily, stable id afterwards. A loss always goes
+        // through the sink (error.rs), which registers the future under
+        // this same lock at the first report, before completing it: a
+        // device that is already lost already has its future here, and the
+        // loss event is delivered exactly once.
         let mut lost = device.lost_future.lock();
         let future_id = match *lost {
             Some(id) => id,
@@ -1243,9 +1249,6 @@ pub unsafe extern "C" fn wgpuDeviceGetLostFuture(device: native::WGPUDevice) -> 
                     crate::future::Source::Cpu,
                 );
                 *lost = Some(id);
-                if device.device_lost.load(atomic::Ordering::SeqCst) {
-                    crate::future::complete(id, Box::new(|| ()));
-                }
                 id
             }
         };

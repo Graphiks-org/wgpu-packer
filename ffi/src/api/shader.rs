@@ -50,13 +50,6 @@ pub unsafe extern "C" fn wgpuShaderModuleGetCompilationInfo(
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
-        // Synchronous resolution: the diagnostics are already known.
-        let future_id = crate::future::register(
-            &shader_module.instance.instance,
-            callback_info.mode,
-            crate::future::Source::Cpu,
-        );
-
         // The payload must be Send, and raw pointers are not: carry plain values
         // and build the C structs inside the closure. A message without a
         // source location reports every position as 0.
@@ -92,6 +85,15 @@ pub unsafe extern "C" fn wgpuShaderModuleGetCompilationInfo(
                     .collect(),
                 None => Vec::new(),
             };
+
+        // Synchronous resolution: the diagnostics are already known. The
+        // future is registered once everything is in hand: a call that does
+        // not reach this point leaves no pending future behind.
+        let future_id = crate::future::register(
+            &shader_module.instance.instance,
+            callback_info.mode,
+            crate::future::Source::Cpu,
+        );
 
         crate::future::complete(
             future_id,

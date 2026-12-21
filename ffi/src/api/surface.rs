@@ -1,12 +1,10 @@
 #[allow(clippy::missing_safety_doc)]
 
 use crate::conv::map_surface_configuration;
-use std::{
-    mem::{self},
-    sync::{atomic, Arc},
-};
+use std::{mem, sync::Arc};
 
 use crate::conv;
+use crate::error::handle_error;
 use crate::follow_chain;
 use crate::native;
 use crate::objects::*;
@@ -36,17 +34,25 @@ pub unsafe extern "C" fn wgpuSurfaceConfigure(
             WGPUSType_SurfaceConfigurationExtras => native::WGPUSurfaceConfigurationExtras
         ));
 
+        // No packer lock is held across the engine call: the error below
+        // goes to the device error sink, whose callback may re-enter the
+        // surface API.
         match surface.inner.configure(&device.inner, &surface_config) {
-            // webgpu.h: a configure validation error leaves the surface
-            // unconfigured — getCurrentTexture then reports Error through its
-            // out-status. Never a process abort.
+            // wgpu.h hands this error back instead of routing it: it is
+            // reported like any engine error (current scope or uncaptured
+            // error handler). A configure validation error leaves the
+            // surface unconfigured — getCurrentTexture then reports Error
+            // through its out-status. Never a process abort.
             Err(cause) => {
-                log::error!("wgpuSurfaceConfigure: {cause}");
+                handle_error(&device.error_sink, cause, None, "wgpuSurfaceConfigure");
                 *surface.data.lock() = None;
+                surface.frames.release_current();
             }
             Ok(()) => {
+                let error_sink = device.error_sink.clone();
                 let mut surface_data_guard = surface.data.lock();
                 *surface_data_guard = Some(SurfaceData {
+                    error_sink,
                     texture_data: TextureData {
                         usage: config.usage,
                         dimension: native::WGPUTextureDimension_2D,
@@ -66,9 +72,9 @@ pub unsafe extern "C" fn wgpuSurfaceConfigure(
                         ),
                     },
                 });
-                surface
-                    .has_surface_presented
-                    .store(false, atomic::Ordering::SeqCst);
+                drop(surface_data_guard);
+                // A (re)configured surface has acquired no frame.
+                surface.frames.release_current();
             }
         };
         },
@@ -253,25 +259,23 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
         let surface = surface.as_ref().expect("invalid surface");
         let surface_texture = surface_texture.expect("invalid return pointer \"surface_texture\"");
 
-        let surface_data_guard = surface.data.lock();
-        let surface_data = match surface_data_guard.as_ref() {
-            Some(surface_data) => surface_data,
-            None => {
-                // webgpu.h: an unconfigured (or deconfigured) surface is a
-                // validation error reported through the out-status, not a
-                // process abort.
-                log::error!("wgpuSurfaceGetCurrentTexture: surface is not configured");
-                surface_texture.texture = std::ptr::null_mut();
-                surface_texture.status = native::WGPUSurfaceGetCurrentTextureStatus_Error;
-                return;
-            }
+        // A copy, then the lock goes: the engine call may report an error
+        // to the consumer's handler, which may re-enter the surface API.
+        let configured = surface.data.lock().as_ref().map(|surface_data| {
+            (surface_data.texture_data, surface_data.error_sink.clone())
+        });
+        let Some((texture_data, error_sink)) = configured else {
+            // webgpu.h: an unconfigured (or deconfigured) surface is a
+            // validation error reported through the out-status, not a
+            // process abort. There is no configured device to report it to.
+            log::error!("wgpuSurfaceGetCurrentTexture: surface is not configured");
+            surface_texture.texture = std::ptr::null_mut();
+            surface_texture.status = native::WGPUSurfaceGetCurrentTextureStatus_Error;
+            return;
         };
 
         match surface.inner.get_current_texture() {
             Ok(wgc::present::SurfaceOutput { status, texture }) => {
-                surface
-                    .has_surface_presented
-                    .store(false, atomic::Ordering::SeqCst);
                 surface_texture.status = match status {
                     wgt::SurfaceStatus::Good => {
                         native::WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal
@@ -288,18 +292,30 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
                         native::WGPUSurfaceGetCurrentTextureStatus_Error
                     }
                 };
+                // One flag per frame: the frame decides of itself when it
+                // goes (cf. SurfaceFrames).
                 surface_texture.texture = match texture {
-                    Some(inner) => Arc::into_raw(Arc::new(WGPUTextureImpl {
-                        inner,
-                        data: surface_data.texture_data,
-                        surface: Some(surface.inner.clone()),
-                        has_surface_presented: surface.has_surface_presented.clone(),
-                    })),
+                    Some(inner) => {
+                        let presented = surface.frames.acquired();
+                        Arc::into_raw(Arc::new(WGPUTextureImpl {
+                            inner,
+                            data: texture_data,
+                            frame: Some(SurfaceFrame {
+                                surface: surface.inner.clone(),
+                                frames: surface.frames.clone(),
+                                presented,
+                            }),
+                        }))
+                    }
                     None => std::ptr::null_mut(),
                 };
             }
+            // wgpu.h hands this error back instead of routing it (a second
+            // acquisition without a presentation, a lost device...): it is
+            // reported like any engine error, and the out-status stays the
+            // C answer.
             Err(cause) => {
-                log::error!("wgpuSurfaceGetCurrentTexture: {cause}");
+                handle_error(&error_sink, cause, None, "wgpuSurfaceGetCurrentTexture");
                 surface_texture.texture = std::ptr::null_mut();
                 surface_texture.status = native::WGPUSurfaceGetCurrentTextureStatus_Error;
             }
@@ -312,13 +328,10 @@ pub unsafe extern "C" fn wgpuSurfaceGetCurrentTexture(
 /// changed since the previous present (none for a full present). Shared by
 /// wgpuSurfacePresent and wgpuSurfacePresentWithDamage.
 fn present(surface: &WGPUSurfaceImpl, damage_rects: &[wgt::Rect<u32>]) -> native::WGPUStatus {
-    // The flag is set BEFORE presenting: wgpu-core takes the image away from
-    // the surface during present, so a texture released between the two lines
-    // must not try to discard it. Setting it after left a window where the
-    // drop path called surface_texture_discard on a freed image.
-    surface
-        .has_surface_presented
-        .store(true, atomic::Ordering::SeqCst);
+    // The current frame's flag is set BEFORE presenting: wgpu-core takes the
+    // image away from the surface during present, so a frame released
+    // between the two lines must not try to give it back.
+    surface.frames.mark_presented();
 
     match surface.inner.present_with_damage(damage_rects) {
         // Honest statuses: this header revision's WGPUStatus
@@ -387,12 +400,11 @@ pub unsafe extern "C" fn wgpuSurfaceUnconfigure(surface: native::WGPUSurface) {
         || {
 
         let surface = surface.as_ref().expect("invalid surface");
-        let mut surface_data_guard = surface.data.lock();
-        let _ = surface_data_guard.take(); // drop SurfaceData
+        drop(surface.data.lock().take()); // drop SurfaceData, lock released
+        // No frame is current any more: a frame handle that outlives the
+        // unconfiguration gives nothing back (cf. SurfaceFrames).
+        surface.frames.release_current();
         surface.inner.unconfigure();
-        surface
-            .has_surface_presented
-            .store(false, atomic::Ordering::SeqCst);
         },
     )
 }

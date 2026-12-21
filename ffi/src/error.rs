@@ -212,7 +212,10 @@ enum DeliveryAction {
             *mut std::os::raw::c_void,
             *mut std::os::raw::c_void,
         ),
-        device: *const WGPUDeviceImpl,
+        /// The handle handed to the callback, kept alive until it returns.
+        /// A sink outlives its device through the queue or an encoder that
+        /// hold it: the handle is upgraded, never a pointer to a dropped one.
+        device: Arc<WGPUDeviceImpl>,
         typ: native::WGPUErrorType,
         msg: String,
         userdata: Userdata,
@@ -221,6 +224,26 @@ enum DeliveryAction {
         future_id: u64,
         payload: crate::future::Payload,
     },
+}
+
+/// Error type reported to C and filter of the scope that captures it. A
+/// device loss has neither: it completes the lost future instead.
+fn error_type_and_filter(err: &crate::Error) -> Option<(native::WGPUErrorType, crate::ErrorFilter)> {
+    match err {
+        crate::Error::DeviceLost { .. } => None,
+        crate::Error::OutOfMemory { .. } => Some((
+            native::WGPUErrorType_OutOfMemory,
+            crate::ErrorFilter::OutOfMemory,
+        )),
+        crate::Error::Validation { .. } => Some((
+            native::WGPUErrorType_Validation,
+            crate::ErrorFilter::Validation,
+        )),
+        crate::Error::Internal { .. } => Some((
+            native::WGPUErrorType_Internal,
+            crate::ErrorFilter::Internal,
+        )),
+    }
 }
 
 impl ErrorSinkRaw {
@@ -243,37 +266,36 @@ impl ErrorSinkRaw {
         reason: native::WGPUDeviceLostReason,
         message: String,
     ) -> Option<(u64, crate::future::Payload)> {
-        if let Some(device) = self.device.upgrade() {
-            if !device.device_lost.swap(true, atomic::Ordering::SeqCst) {
-                // Lock order: sink (held by the caller) then
-                // lost_future — never the reverse.
-                let future_id = {
-                    let mut lost = device.lost_future.lock();
-                    match *lost {
-                        Some(id) => id,
-                        None => {
-                            let id = crate::future::register(
-                                &device.adapter.instance.instance,
-                                self.device_lost_mode,
-                                crate::future::Source::Cpu,
-                            );
-                            *lost = Some(id);
-                            id
-                        }
-                    }
-                };
-                let payload = lost_callback_payload(
-                    &self.device_lost_handler,
-                    device,
-                    reason,
-                    message,
-                );
-                return Some((future_id, payload));
-            }
+        let device = self.device.upgrade()?;
+        // The loss flag and the lost future move together, under the
+        // lost-future lock. Set apart, a concurrent wgpuDeviceGetLostFuture
+        // could see "lost, no future" in between and complete an empty one:
+        // in AllowSpontaneous mode the real callback payload was then dropped.
+        // Lock order: sink (held by the caller) then lost_future — never the
+        // reverse.
+        let mut lost = device.lost_future.lock();
+        if device.device_lost.swap(true, atomic::Ordering::SeqCst) {
+            // Already reported: loss is delivered once.
+            return None;
         }
+        let future_id = match *lost {
+            Some(id) => id,
+            None => {
+                let id = crate::future::register(
+                    &device.adapter.instance.instance,
+                    self.device_lost_mode,
+                    crate::future::Source::Cpu,
+                );
+                *lost = Some(id);
+                id
+            }
+        };
+        drop(lost);
+        let payload =
+            lost_callback_payload(&self.device_lost_handler, device, reason, message);
+        Some((future_id, payload))
         // Device already destroyed (upgrade failed): no object left to
         // notify — the callback is never fired on a dangling handle.
-        None
     }
 
     /// Engine-side loss report — the invocation of wgpu-core's
@@ -311,18 +333,10 @@ impl ErrorSinkRaw {
                     None => DeliveryAction::None,
                 };
             }
-            crate::Error::OutOfMemory { .. } => (
-                native::WGPUErrorType_OutOfMemory,
-                crate::ErrorFilter::OutOfMemory,
-            ),
-            crate::Error::Validation { .. } => (
-                native::WGPUErrorType_Validation,
-                crate::ErrorFilter::Validation,
-            ),
-            crate::Error::Internal { .. } => (
-                native::WGPUErrorType_Internal,
-                crate::ErrorFilter::Internal,
-            ),
+            _ => match error_type_and_filter(&err) {
+                Some(pair) => pair,
+                None => return DeliveryAction::None,
+            },
         };
 
         match self
@@ -338,13 +352,24 @@ impl ErrorSinkRaw {
                 DeliveryAction::None
             }
             None => match self.uncaptured_handler.callback {
-                Some(callback) => DeliveryAction::Uncaptured {
-                    callback,
-                    device: self.device.as_ptr(),
-                    typ,
-                    msg: err.to_string(),
-                    userdata: self.uncaptured_handler.userdata,
-                },
+                Some(callback) => {
+                    // The device handle is handed to the callback: it must
+                    // be alive. Once the device is released there is no
+                    // handle left (the sink survives through the queue or an
+                    // encoder): the error is logged, the callback is not
+                    // fired on a dangling pointer.
+                    let Some(device) = self.device.upgrade() else {
+                        log::error!("uncaptured error on a released device: {err}");
+                        return DeliveryAction::None;
+                    };
+                    DeliveryAction::Uncaptured {
+                        callback,
+                        device,
+                        typ,
+                        msg: err.to_string(),
+                        userdata: self.uncaptured_handler.userdata,
+                    }
+                }
                 None => DeliveryAction::None,
             },
         }
@@ -368,7 +393,9 @@ fn deliver_on_mutex(sink_mutex: &Mutex<ErrorSinkRaw>, err: crate::Error) {
         } => {
             // Outside the sink mutex and with any active ENGINE_CALL guard
             // suspended: a consumer callback may safely re-enter the API.
+            // `device` (an Arc) lives until the callback has returned.
             let _saved = SavedEngineCall::suspend();
+            let device = Arc::as_ptr(&device);
             unsafe {
                 callback(
                     &device,
@@ -560,17 +587,22 @@ mod tests {
     }
     impl error::Error for DummyError {}
 
+    /// A sink outlives its device through the objects that hold it (queue,
+    /// command encoder...). Once the device handle is released there is no
+    /// handle left to hand to the uncaptured-error callback: the callback is
+    /// not fired (never a dangling pointer), while an error scope still
+    /// receives the error.
     #[test]
-    fn internal_error_maps_to_internal_filter_and_type() {
-        static SEEN_TYPE: AtomicU32 = AtomicU32::new(0);
+    fn uncaptured_error_on_a_released_device_fires_no_callback() {
+        static FIRED: AtomicU32 = AtomicU32::new(0);
         unsafe extern "C" fn on_uncaptured(
             _device: *const native::WGPUDevice,
-            typ: native::WGPUErrorType,
+            _typ: native::WGPUErrorType,
             _msg: native::WGPUStringView,
             _u1: *mut std::os::raw::c_void,
             _u2: *mut std::os::raw::c_void,
         ) {
-            SEEN_TYPE.store(typ as u32, Ordering::SeqCst);
+            FIRED.fetch_add(1, Ordering::SeqCst);
         }
 
         let mut raw = ErrorSinkRaw::new(
@@ -584,21 +616,28 @@ mod tests {
         };
         let sink: ErrorSink = Arc::new(Mutex::new(raw));
 
-        // Uncaptured delivery reports WGPUErrorType_Internal.
-        ErrorSinkRaw::deliver(
-            &sink,
-            Error::Internal {
+        for err in [
+            Error::Validation {
                 source: Box::new(DummyError("boom")),
+                description: "validation boom".to_string(),
+            },
+            Error::OutOfMemory {
+                source: Box::new(DummyError("oom")),
+            },
+            Error::Internal {
+                source: Box::new(DummyError("internal")),
                 description: "internal boom".to_string(),
             },
-        );
+        ] {
+            ErrorSinkRaw::deliver(&sink, err);
+        }
         assert_eq!(
-            SEEN_TYPE.load(Ordering::SeqCst),
-            native::WGPUErrorType_Internal as u32
+            FIRED.load(Ordering::SeqCst),
+            0,
+            "no callback is fired on a released device"
         );
 
-        // With an Internal scope pushed, the error is captured in that scope.
-        SEEN_TYPE.store(0, Ordering::SeqCst);
+        // A scope still captures: the error is not lost on its author.
         sink.lock().scopes.push(ErrorScope {
             error: None,
             filter: ErrorFilter::Internal,
@@ -610,12 +649,54 @@ mod tests {
                 description: "scoped internal".to_string(),
             },
         );
-        assert_eq!(SEEN_TYPE.load(Ordering::SeqCst), 0);
+        assert_eq!(FIRED.load(Ordering::SeqCst), 0);
         let popped = sink.lock().scopes.pop().expect("scope present");
         match popped.error {
             Some(Error::Internal { description, .. }) => assert_eq!(description, "scoped internal"),
             other => panic!("expected captured Error::Internal, got {other:?}"),
         }
+    }
+
+    /// The error type reported to C and the filter of the scope that
+    /// captures it: one pair per error kind, none for a device loss (which
+    /// completes the lost future instead).
+    #[test]
+    fn error_type_and_capturing_scope_match_each_error_kind() {
+        assert_eq!(
+            error_type_and_filter(&Error::OutOfMemory {
+                source: Box::new(DummyError("oom")),
+            }),
+            Some((
+                native::WGPUErrorType_OutOfMemory,
+                ErrorFilter::OutOfMemory,
+            ))
+        );
+        assert_eq!(
+            error_type_and_filter(&Error::Validation {
+                source: Box::new(DummyError("v")),
+                description: String::new(),
+            }),
+            Some((
+                native::WGPUErrorType_Validation,
+                ErrorFilter::Validation,
+            ))
+        );
+        assert_eq!(
+            error_type_and_filter(&Error::Internal {
+                source: Box::new(DummyError("i")),
+                description: String::new(),
+            }),
+            Some((
+                native::WGPUErrorType_Internal,
+                ErrorFilter::Internal,
+            ))
+        );
+        assert_eq!(
+            error_type_and_filter(&Error::DeviceLost {
+                source: Box::new(DummyError("lost")),
+            }),
+            None
+        );
     }
 
     #[test]

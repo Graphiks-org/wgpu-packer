@@ -106,7 +106,10 @@ pub unsafe extern "C" fn wgpuDeviceCreateBlas(
         // wgpu-core returns the error instead of routing it: the packer keeps
         // the C contract of the nullable return.
         match device.inner.create_blas(&desc, wgt_sizes) {
-            (blas, None) => Arc::into_raw(Arc::new(WGPUBlasImpl { inner: blas })),
+            (blas, None) => Arc::into_raw(Arc::new(WGPUBlasImpl {
+                inner: blas,
+                error_sink: device.error_sink.clone(),
+            })),
             (_, Some(cause)) => {
                 handle_error(
                     &device.error_sink,
@@ -133,7 +136,10 @@ pub unsafe extern "C" fn wgpuQueueCompactBlas(
         // keeps the C contract of the nullable return, and reports.
         let (compacted, error) = queue.queue.inner.compact_blas(&blas.inner);
         match error {
-            None => Arc::into_raw(Arc::new(WGPUBlasImpl { inner: compacted })),
+            None => Arc::into_raw(Arc::new(WGPUBlasImpl {
+                inner: compacted,
+                error_sink: queue.error_sink.clone(),
+            })),
             Some(cause) => {
                 handle_error(&queue.error_sink, cause, None, "wgpuQueueCompactBlas");
                 std::ptr::null_mut()
@@ -238,6 +244,10 @@ pub unsafe extern "C" fn wgpuBlasPrepareCompactAsync(
                 u1: userdata1,
                 u2: userdata2,
             };
+            // The C callback only learns `ok`: the cause of a failed size
+            // query goes to the device error sink (current scope or
+            // uncaptured error handler).
+            let error_sink = blas.error_sink.clone();
             let boxed: wgc::resource::BlasCompactCallback =
                 Box::new(move |result: wgc::resource::BlasPrepareCompactResult| {
                     // Moving the WHOLE binding (not its fields) makes the
@@ -245,19 +255,28 @@ pub unsafe extern "C" fn wgpuBlasPrepareCompactAsync(
                     // covers the raw pointers (RFC 2229 disjoint captures
                     // would otherwise bypass it).
                     let ud = userdata;
-                    let ok = result.is_ok();
-                    if !ok {
-                        log::error!("wgpuBlasPrepareCompactAsync: {result:?}");
-                    }
+                    let ok = match result {
+                        Ok(()) => true,
+                        Err(cause) => {
+                            handle_error(&error_sink, cause, None, "wgpuBlasPrepareCompactAsync");
+                            false
+                        }
+                    };
                     (ud.callback)(ok as native::WGPUBool, ud.u1, ud.u2);
                 });
             boxed
         });
 
+        // wgpu-core hands a refusal back instead of routing it, and has
+        // already passed it to the callback closure, which reported it:
+        // the call answers 0. Without a callback nothing reported yet.
+        let had_callback = callback.is_some();
         match blas.inner.prepare_compact_async(closure) {
             Ok(index) => index,
             Err(cause) => {
-                log::error!("wgpuBlasPrepareCompactAsync: {cause}");
+                if !had_callback {
+                    handle_error(&blas.error_sink, cause, None, "wgpuBlasPrepareCompactAsync");
+                }
                 0
             }
         }
@@ -270,8 +289,10 @@ pub unsafe extern "C" fn wgpuBlasReadyForCompaction(blas: native::WGPUBlas) -> n
         let blas = blas.as_ref().expect("invalid blas");
         match blas.inner.ready_for_compaction() {
             Ok(ready) => ready as native::WGPUBool,
+            // A BLAS that is not valid is not ready either; the cause goes
+            // to the device error sink (wgpu-core hands it back unrouted).
             Err(cause) => {
-                log::error!("wgpuBlasReadyForCompaction: {cause}");
+                handle_error(&blas.error_sink, cause, None, "wgpuBlasReadyForCompaction");
                 false as native::WGPUBool
             }
         }
@@ -459,18 +480,25 @@ pub unsafe extern "C" fn wgpuCommandEncoderMarkAccelerationStructuresBuilt(
         "wgpuCommandEncoderMarkAccelerationStructuresBuilt",
         (),
         || {
-        let encoder = command_encoder.as_ref().expect("invalid command encoder");
+        let _ = (command_encoder, blas, blas_count, tlas, tlas_count);
 
-        let blases: Vec<Arc<wgc::resource::Blas>> = make_slice(blas, blas_count)
-            .iter()
-            .map(|blas| blas.as_ref().expect("invalid blas handle").inner.clone())
-            .collect();
-        let tlases: Vec<Arc<wgc::resource::Tlas>> = make_slice(tlas, tlas_count)
-            .iter()
-            .map(|tlas| tlas.as_ref().expect("invalid tlas handle").inner.clone())
-            .collect();
-
-        encoder.inner.mark_acceleration_structures_built(&blases, &tlases);
+        // Records nothing. wgpu 31 tracks the builds of
+        // wgpuCommandEncoderBuildAccelerationStructures itself: the mark
+        // only serves builds encoded through the raw HAL encoder, which this
+        // packer does not expose. Forwarded, it would make wgpu-core panic
+        // on an encoder that received any regular command ("Mixing the wgpu
+        // encoding API with the raw encoding API is not permitted"), or
+        // declare built the structures of an encoder that never built them.
+        // The symbol stays for the C ABI.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "wgpuCommandEncoderMarkAccelerationStructuresBuilt records nothing: \
+                 wgpuCommandEncoderBuildAccelerationStructures tracks its builds \
+                 itself; the mark only serves raw HAL encoder builds, which this \
+                 packer does not expose"
+            );
+        });
         },
     )
 }

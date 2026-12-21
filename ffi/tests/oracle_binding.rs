@@ -4182,3 +4182,995 @@ fn parity_surface_smoke() {
         common::release_instance(instance);
     }
 }
+
+/// The compaction entry points of a BLAS report to the device error
+/// handler (wgpu.h). On an adapter with ray queries: a BLAS that was never
+/// built is not ready for compaction (0, and that is not an error), and a
+/// size query on it is refused — 0, the callback answers ok = 0, and
+/// exactly one error reaches the handler, with or without a callback.
+/// Skipped without such an adapter.
+#[test]
+fn blas_compaction_refusal_reaches_the_error_handler() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let adapter = adapters.iter().copied().find(|&adapter| {
+            wgpu_packer::wgpuAdapterHasFeature(adapter, WGPUNativeFeature_RayQuery) == 1
+        });
+        let Some(adapter) = adapter else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+
+        // A BLAS needs the ray-tracing limits on the device: the adapter's
+        // limits are requested back, native chain included.
+        let mut adapter_native = zeroed::<WGPUNativeLimits>();
+        adapter_native.chain.sType = WGPUSType_NativeLimits;
+        let mut required = zeroed::<WGPULimits>();
+        required.nextInChain = &mut adapter_native.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut required)),
+            WGPUStatus_Success
+        );
+        if adapter_native.maxBlasGeometryCount < 1 || adapter_native.maxBlasPrimitiveCount < 1 {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        }
+
+        // The experimental opt-in and the RayQuery feature.
+        let mut experimental = zeroed::<WGPUExperimentalFeaturesExtras>();
+        experimental.chain.sType = WGPUSType_ExperimentalFeaturesExtras;
+        experimental.enabled = 1;
+        let mut features = [WGPUNativeFeature_RayQuery];
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.nextInChain = &mut experimental.chain;
+        ddesc.requiredFeatures = features.as_mut_ptr();
+        ddesc.requiredFeatureCount = features.len();
+        ddesc.requiredLimits = &required;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+        assert!(!device.is_null());
+
+        // One BLAS with one triangle geometry, never built.
+        let mut geometry = zeroed::<WGPUBlasTriangleGeometrySize>();
+        geometry.vertexFormat = WGPUVertexFormat_Float32x3;
+        geometry.vertexCount = 3;
+        geometry.indexFormat = WGPUIndexFormat_Undefined;
+        geometry.indexCount = 0xFFFF_FFFF;
+        let mut sizes = zeroed::<WGPUBlasGeometrySizeDescriptors>();
+        sizes.triangleGeometries = &geometry;
+        sizes.triangleGeometryCount = 1;
+        let blas_descriptor = zeroed::<WGPUBlasDescriptor>();
+        let blas = wgpu_packer::wgpuDeviceCreateBlas(
+            device,
+            Some(&blas_descriptor),
+            Some(&sizes),
+        );
+        assert!(!blas.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // Not built: not ready, and that is not an error.
+        assert_eq!(wgpu_packer::wgpuBlasReadyForCompaction(blas), 0);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // [calls, last ok] of the compaction callback.
+        let mut seen = Box::new([0usize; 2]);
+        unsafe extern "C" fn on_compact(
+            ok: WGPUBool,
+            userdata1: *mut core::ffi::c_void,
+            _userdata2: *mut core::ffi::c_void,
+        ) {
+            let seen = &mut *(userdata1 as *mut [usize; 2]);
+            seen[0] += 1;
+            seen[1] = ok as usize;
+        }
+
+        // A size query on an unbuilt BLAS is refused: the callback is
+        // called on the spot with ok = 0, the call answers 0, and the
+        // cause reaches the error handler exactly once.
+        let index = wgpu_packer::wgpuBlasPrepareCompactAsync(
+            blas,
+            Some(on_compact),
+            &mut *seen as *mut [usize; 2] as *mut core::ffi::c_void,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(index, 0);
+        assert_eq!(seen[0], 1, "the callback is called once, on the spot");
+        assert_eq!(seen[1], 0, "and answers ok = 0");
+        assert_eq!(errors.count(), 1, "{}", errors.describe());
+        assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
+
+        // Without a callback the refusal is reported exactly once as well.
+        assert_eq!(
+            wgpu_packer::wgpuBlasPrepareCompactAsync(
+                blas,
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(
+            errors.count(),
+            2,
+            "one report per refused query, no more: {}",
+            errors.describe()
+        );
+
+        wgpu_packer::wgpuBlasRelease(blas);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A BLAS is built from a vertex buffer, then compacted. On an adapter
+/// with ray queries: the build goes through a command encoder and a
+/// submit, the compacted-size query answers ok = 1 after a poll, the BLAS
+/// is ready for compaction, and `wgpuQueueCompactBlas` returns a new BLAS.
+/// Nothing is reported on the way. The mark of built structures is a no-op
+/// beside it. Metal only (measured there: the compacted-size query depends
+/// on the backend's driver support). Skipped without such an adapter.
+#[cfg(target_os = "macos")]
+#[test]
+fn blas_build_then_compaction_cycle() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let adapter = adapters.iter().copied().find(|&adapter| {
+            wgpu_packer::wgpuAdapterHasFeature(adapter, WGPUNativeFeature_RayQuery) == 1
+        });
+        let Some(adapter) = adapter else {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        };
+        let mut adapter_native = zeroed::<WGPUNativeLimits>();
+        adapter_native.chain.sType = WGPUSType_NativeLimits;
+        let mut required = zeroed::<WGPULimits>();
+        required.nextInChain = &mut adapter_native.chain;
+        assert_eq!(
+            wgpu_packer::wgpuAdapterGetLimits(adapter, Some(&mut required)),
+            WGPUStatus_Success
+        );
+        if adapter_native.maxBlasGeometryCount < 1 || adapter_native.maxBlasPrimitiveCount < 1 {
+            release_adapters(&adapters);
+            common::release_instance(instance);
+            return;
+        }
+
+        let mut experimental = zeroed::<WGPUExperimentalFeaturesExtras>();
+        experimental.chain.sType = WGPUSType_ExperimentalFeaturesExtras;
+        experimental.enabled = 1;
+        let mut features = [WGPUNativeFeature_RayQuery];
+        let mut ddesc = zeroed::<WGPUDeviceDescriptor>();
+        ddesc.nextInChain = &mut experimental.chain;
+        ddesc.requiredFeatures = features.as_mut_ptr();
+        ddesc.requiredFeatureCount = features.len();
+        ddesc.requiredLimits = &required;
+        let (status, device, errors) = request_device_with_collected_errors(adapter, &mut ddesc);
+        assert_eq!(status, WGPURequestDeviceStatus_Success, "{}", errors.describe());
+        assert!(!device.is_null());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+
+        // One triangle: three float3 vertices, an input of acceleration
+        // structure builds.
+        let triangle: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut buffer_descriptor = zeroed::<WGPUBufferDescriptor>();
+        buffer_descriptor.size = 64;
+        buffer_descriptor.usage = WGPUBufferUsage_CopyDst | WGPUNativeBufferUsage_BlasInput;
+        let vertices = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&buffer_descriptor));
+        assert!(!vertices.is_null(), "{}", errors.describe());
+        wgpu_packer::wgpuQueueWriteBuffer(
+            queue,
+            vertices,
+            0,
+            triangle.as_ptr() as *const core::ffi::c_void,
+            std::mem::size_of_val(&triangle),
+        );
+
+        // The BLAS allows compaction: one triangle geometry of 3 vertices.
+        let mut blas_descriptor = zeroed::<WGPUBlasDescriptor>();
+        blas_descriptor.flags = WGPUNativeAsFlags_AllowCompaction;
+        let mut geometry = zeroed::<WGPUBlasTriangleGeometrySize>();
+        geometry.vertexFormat = WGPUVertexFormat_Float32x3;
+        geometry.vertexCount = 3;
+        geometry.indexFormat = WGPUIndexFormat_Undefined;
+        geometry.indexCount = 0xFFFF_FFFF;
+        geometry.flags = WGPUNativeAsGeometryFlags_Opaque;
+        let mut sizes = zeroed::<WGPUBlasGeometrySizeDescriptors>();
+        sizes.triangleGeometries = &geometry;
+        sizes.triangleGeometryCount = 1;
+        let blas = wgpu_packer::wgpuDeviceCreateBlas(
+            device,
+            Some(&blas_descriptor),
+            Some(&sizes),
+        );
+        assert!(!blas.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        // The build: one entry, no TLAS.
+        let mut build_geometry = zeroed::<WGPUBlasTriangleBuildGeometry>();
+        build_geometry.size = geometry;
+        build_geometry.vertexBuffer = vertices;
+        build_geometry.firstIndex = 0xFFFF_FFFF;
+        build_geometry.vertexStride = 12;
+        build_geometry.transformBufferOffset = u64::MAX;
+        let mut entry = zeroed::<WGPUBlasBuildEntry>();
+        entry.blas = blas;
+        entry.triangleGeometries = &build_geometry;
+        entry.triangleGeometryCount = 1;
+        let encoder_descriptor = zeroed::<WGPUCommandEncoderDescriptor>();
+        let encoder =
+            wgpu_packer::wgpuDeviceCreateCommandEncoder(device, Some(&encoder_descriptor));
+        wgpu_packer::wgpuCommandEncoderBuildAccelerationStructures(
+            encoder,
+            &entry,
+            1,
+            std::ptr::null(),
+            0,
+        );
+
+        // The mark is a no-op: the build call tracks its own builds. It
+        // neither records nor drops anything (no contained panic) and the
+        // encoder still takes a regular command afterwards.
+        let mut scratch_descriptor = zeroed::<WGPUBufferDescriptor>();
+        scratch_descriptor.size = 16;
+        scratch_descriptor.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_Storage;
+        let scratch = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&scratch_descriptor));
+        assert!(!scratch.is_null());
+        without_contained_panics(|| {
+            wgpu_packer::wgpuCommandEncoderMarkAccelerationStructuresBuilt(
+                encoder,
+                &blas,
+                1,
+                std::ptr::null(),
+                0,
+            );
+            wgpu_packer::wgpuCommandEncoderClearBuffer(encoder, scratch, 0, u64::MAX);
+        });
+        let command_buffer = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+        assert!(!command_buffer.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "the build encodes: {}", errors.describe());
+        wgpu_packer::wgpuQueueSubmit(queue, 1, &command_buffer);
+        wgpu_packer::wgpuDevicePoll(device, true, None);
+
+        // [calls, last ok] of the compaction callback.
+        let mut seen = Box::new([0usize; 2]);
+        unsafe extern "C" fn on_compact(
+            ok: WGPUBool,
+            userdata1: *mut core::ffi::c_void,
+            _userdata2: *mut core::ffi::c_void,
+        ) {
+            let seen = &mut *(userdata1 as *mut [usize; 2]);
+            seen[0] += 1;
+            seen[1] = ok as usize;
+        }
+
+        // A built BLAS that allows compaction: the size query is accepted
+        // and answered at a poll. Its return value is the submission the
+        // query waits for: 0 here, the build is already complete ("no wait
+        // is necessary") — the callback is what tells acceptance from a
+        // refusal (ok = 0 and a reported error).
+        seen[0] = 0;
+        let _index = wgpu_packer::wgpuBlasPrepareCompactAsync(
+            blas,
+            Some(on_compact),
+            &mut *seen as *mut [usize; 2] as *mut core::ffi::c_void,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(errors.count(), 0, "nothing refused: {}", errors.describe());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while seen[0] == 0 {
+            wgpu_packer::wgpuDevicePoll(device, false, None);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the size query callback never came: {}",
+                errors.describe()
+            );
+        }
+        assert_eq!(seen[0], 1);
+        assert_eq!(seen[1], 1, "the size is known: {}", errors.describe());
+        assert_eq!(wgpu_packer::wgpuBlasReadyForCompaction(blas), 1);
+        let compacted = wgpu_packer::wgpuQueueCompactBlas(queue, blas);
+        assert!(!compacted.is_null(), "{}", errors.describe());
+        assert_eq!(errors.count(), 0, "nothing reported: {}", errors.describe());
+
+        wgpu_packer::wgpuBlasRelease(compacted);
+        wgpu_packer::wgpuBlasRelease(blas);
+        wgpu_packer::wgpuBufferRelease(scratch);
+        wgpu_packer::wgpuCommandBufferRelease(command_buffer);
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        wgpu_packer::wgpuBufferRelease(vertices);
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding oracles: mapped ranges at an offset, diagnostics, queries,
+// copies, bundles and the draw cap of a pass.
+// ---------------------------------------------------------------------------
+
+/// Maps `buffer` (AllowSpontaneous), polls until the callback came, and
+/// returns its status.
+unsafe fn map_and_wait(
+    device: WGPUDevice,
+    buffer: WGPUBuffer,
+    mode: WGPUMapMode,
+    size: usize,
+) -> WGPUMapAsyncStatus {
+    unsafe extern "C" fn on_mapped(
+        status: WGPUMapAsyncStatus,
+        _message: WGPUStringView,
+        userdata1: *mut core::ffi::c_void,
+        _userdata2: *mut core::ffi::c_void,
+    ) {
+        let slot = &*(userdata1 as *mut [AtomicUsize; 2]);
+        slot[1].store(status as usize, Ordering::SeqCst);
+        slot[0].store(1, Ordering::SeqCst);
+    }
+    let slot = Box::new([AtomicUsize::new(0), AtomicUsize::new(usize::MAX)]);
+    let mut callback_info = zeroed::<WGPUBufferMapCallbackInfo>();
+    callback_info.mode = WGPUCallbackMode_AllowSpontaneous;
+    callback_info.callback = Some(on_mapped);
+    callback_info.userdata1 = &*slot as *const [AtomicUsize; 2] as *mut core::ffi::c_void;
+    let future = wgpu_packer::wgpuBufferMapAsync(buffer, mode, 0, size, callback_info);
+    assert_ne!(future.id, 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while slot[0].load(Ordering::SeqCst) == 0 {
+        wgpu_packer::wgpuDevicePoll(device, false, None);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the mapping callback never came"
+        );
+    }
+    slot[1].load(Ordering::SeqCst) as WGPUMapAsyncStatus
+}
+
+unsafe fn create_buffer(
+    device: WGPUDevice,
+    size: u64,
+    usage: WGPUBufferUsage,
+) -> WGPUBuffer {
+    let mut descriptor = zeroed::<WGPUBufferDescriptor>();
+    descriptor.size = size;
+    descriptor.usage = usage;
+    let buffer = wgpu_packer::wgpuDeviceCreateBuffer(device, Some(&descriptor));
+    assert!(!buffer.is_null());
+    buffer
+}
+
+/// The mapped-range entry points copy exactly their range, at a non-zero
+/// offset: a write lands where it is told and nowhere else, the pointer of
+/// `wgpuBufferGetMappedRange` at that offset shows it, and a read copies
+/// the bytes the queue wrote. A range that leaves the mapping is refused.
+#[test]
+fn mapped_ranges_copy_exactly_their_range_at_a_nonzero_offset() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+
+        // Write side: a MAP_WRITE buffer, pre-filled through its pointer.
+        let mapped = create_buffer(
+            device,
+            128,
+            WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc,
+        );
+        assert_eq!(
+            map_and_wait(device, mapped, WGPUMapMode_Write, 128),
+            WGPUMapAsyncStatus_Success
+        );
+        let whole = wgpu_packer::wgpuBufferGetMappedRange(mapped, 0, 128) as *mut u8;
+        assert!(!whole.is_null());
+        std::ptr::write_bytes(whole, 0xAA, 128);
+        let data = [0x5Au8; 16];
+        assert_eq!(
+            wgpu_packer::wgpuBufferWriteMappedRange(
+                mapped,
+                64,
+                data.as_ptr() as *const core::ffi::c_void,
+                data.len()
+            ),
+            WGPUStatus_Success
+        );
+        let bytes = std::slice::from_raw_parts(whole, 128);
+        assert!(bytes[..64].iter().all(|&byte| byte == 0xAA), "before the range");
+        assert!(bytes[64..80].iter().all(|&byte| byte == 0x5A), "the range itself");
+        assert!(bytes[80..].iter().all(|&byte| byte == 0xAA), "after the range");
+        let at_offset = wgpu_packer::wgpuBufferGetMappedRange(mapped, 64, 16) as *const u8;
+        assert_eq!(std::slice::from_raw_parts(at_offset, 16), &data[..]);
+
+        // A range that leaves the mapping: refused, nothing copied.
+        let mut scratch = [0xEEu8; 16];
+        assert_eq!(
+            wgpu_packer::wgpuBufferWriteMappedRange(
+                mapped,
+                120,
+                data.as_ptr() as *const core::ffi::c_void,
+                16
+            ),
+            WGPUStatus_Error
+        );
+        assert!(wgpu_packer::wgpuBufferGetMappedRange(mapped, 120, 16).is_null());
+        assert_eq!(
+            wgpu_packer::wgpuBufferReadMappedRange(
+                mapped,
+                120,
+                scratch.as_mut_ptr() as *mut core::ffi::c_void,
+                16
+            ),
+            WGPUStatus_Error
+        );
+        assert!(bytes[80..].iter().all(|&byte| byte == 0xAA), "nothing written past the end");
+        wgpu_packer::wgpuBufferUnmap(mapped);
+        wgpu_packer::wgpuBufferRelease(mapped);
+
+        // Read side: a MAP_READ buffer the queue wrote at offset 32.
+        let readable = create_buffer(device, 64, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst);
+        let pattern: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        wgpu_packer::wgpuQueueWriteBuffer(
+            queue,
+            readable,
+            32,
+            pattern.as_ptr() as *const core::ffi::c_void,
+            pattern.len(),
+        );
+        assert_eq!(
+            map_and_wait(device, readable, WGPUMapMode_Read, 64),
+            WGPUMapAsyncStatus_Success
+        );
+        let mut copied = [0u8; 8];
+        assert_eq!(
+            wgpu_packer::wgpuBufferReadMappedRange(
+                readable,
+                32,
+                copied.as_mut_ptr() as *mut core::ffi::c_void,
+                copied.len()
+            ),
+            WGPUStatus_Success
+        );
+        assert_eq!(copied, pattern, "the bytes the queue wrote, at their offset");
+        let mut before = [0xFFu8; 8];
+        assert_eq!(
+            wgpu_packer::wgpuBufferReadMappedRange(
+                readable,
+                24,
+                before.as_mut_ptr() as *mut core::ffi::c_void,
+                before.len()
+            ),
+            WGPUStatus_Success
+        );
+        assert_eq!(before, [0u8; 8], "the range before holds no pattern byte");
+        wgpu_packer::wgpuBufferUnmap(readable);
+
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+        wgpu_packer::wgpuBufferRelease(readable);
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// `wgpuShaderModuleGetCompilationInfo` reports the diagnostics wgpu-core
+/// kept on the module: an error message with its line for a module that
+/// failed to parse, and an empty list with `Success` for a clean one.
+#[test]
+fn compilation_info_reports_the_diagnostics_of_the_module() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null());
+
+        // [calls, messages, error messages, smallest error line, longest message length]
+        let seen = Box::new(std::array::from_fn::<_, 5, _>(|_| AtomicUsize::new(0)));
+        unsafe extern "C" fn on_info(
+            status: WGPUCompilationInfoRequestStatus,
+            info: *const WGPUCompilationInfo,
+            userdata1: *mut core::ffi::c_void,
+            _userdata2: *mut core::ffi::c_void,
+        ) {
+            assert_eq!(status, WGPUCompilationInfoRequestStatus_Success);
+            let seen = &*(userdata1 as *mut [AtomicUsize; 5]);
+            seen[0].fetch_add(1, Ordering::SeqCst);
+            let info = &*info;
+            seen[1].store(info.messageCount, Ordering::SeqCst);
+            for index in 0..info.messageCount {
+                let message = &*info.messages.add(index);
+                let length = string_view_bytes(&message.message).len();
+                seen[4].fetch_max(length, Ordering::SeqCst);
+                if message.type_ == WGPUCompilationMessageType_Error {
+                    seen[2].fetch_add(1, Ordering::SeqCst);
+                    seen[3].fetch_min(message.lineNum as usize, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut callback_info = zeroed::<WGPUCompilationInfoCallbackInfo>();
+        callback_info.mode = WGPUCallbackMode_AllowSpontaneous;
+        callback_info.callback = Some(on_info);
+        callback_info.userdata1 = &*seen as *const [AtomicUsize; 5] as *mut core::ffi::c_void;
+
+        // A module whose fragment returns a scalar for a vec4: the error
+        // is on the second line of the source.
+        const BROKEN: &[u8] = b"@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return 1.0; }";
+        let mut source = zeroed::<WGPUShaderSourceWGSL>();
+        source.chain.sType = WGPUSType_ShaderSourceWGSL;
+        source.code = sv(BROKEN);
+        let mut descriptor = zeroed::<WGPUShaderModuleDescriptor>();
+        descriptor.nextInChain = &mut source.chain;
+        let broken = wgpu_packer::wgpuDeviceCreateShaderModule(device, Some(&descriptor));
+        assert!(!broken.is_null());
+        // The parse error itself is an engine validation error, reported.
+        assert_eq!(errors.count(), 1, "{}", errors.describe());
+        seen[3].store(usize::MAX, Ordering::SeqCst);
+        let future = wgpu_packer::wgpuShaderModuleGetCompilationInfo(broken, callback_info);
+        assert_ne!(future.id, 0);
+        assert_eq!(seen[0].load(Ordering::SeqCst), 1, "the callback came once");
+        assert!(seen[1].load(Ordering::SeqCst) >= 1, "at least one message");
+        assert!(seen[2].load(Ordering::SeqCst) >= 1, "at least one error message");
+        assert_eq!(seen[3].load(Ordering::SeqCst), 2, "the error is on the second line");
+        assert!(seen[4].load(Ordering::SeqCst) > 0, "the messages are not empty");
+
+        // A clean module: no message.
+        const CLEAN: &[u8] = b"@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }";
+        source.code = sv(CLEAN);
+        descriptor.nextInChain = &mut source.chain;
+        let clean = wgpu_packer::wgpuDeviceCreateShaderModule(device, Some(&descriptor));
+        assert!(!clean.is_null());
+        seen[1].store(usize::MAX, Ordering::SeqCst);
+        assert_ne!(
+            wgpu_packer::wgpuShaderModuleGetCompilationInfo(clean, callback_info).id,
+            0
+        );
+        assert_eq!(seen[0].load(Ordering::SeqCst), 2);
+        assert_eq!(seen[1].load(Ordering::SeqCst), 0, "a clean module has no message");
+
+        assert_eq!(errors.count(), 1, "only the parse error was reported");
+        wgpu_packer::wgpuShaderModuleRelease(clean);
+        wgpu_packer::wgpuShaderModuleRelease(broken);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// An occlusion query set is created, read back through its entry points,
+/// used by a render pass (which begins and ends the query without drawing)
+/// and resolved into a buffer: the resolve lands in the buffer (zero
+/// sample). `wgpuQuerySetDestroy` keeps the handle readable.
+#[test]
+fn occlusion_query_resolves_its_result_into_a_buffer() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+
+        let mut query_descriptor = zeroed::<WGPUQuerySetDescriptor>();
+        query_descriptor.type_ = WGPUQueryType_Occlusion;
+        query_descriptor.count = 1;
+        let query_set = wgpu_packer::wgpuDeviceCreateQuerySet(device, Some(&query_descriptor));
+        assert!(!query_set.is_null());
+        assert_eq!(wgpu_packer::wgpuQuerySetGetCount(query_set), 1);
+        assert_eq!(wgpu_packer::wgpuQuerySetGetType(query_set), WGPUQueryType_Occlusion);
+
+        let resolved = create_buffer(
+            device,
+            256,
+            WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc,
+        );
+        let readback = create_buffer(
+            device,
+            256,
+            WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst,
+        );
+
+        // The pass needs an attachment to be valid, even with nothing drawn.
+        let mut target_descriptor = texture_descriptor_defaults();
+        target_descriptor.size.width = 4;
+        target_descriptor.size.height = 4;
+        target_descriptor.size.depthOrArrayLayers = 1;
+        target_descriptor.format = WGPUTextureFormat_RGBA8Unorm;
+        target_descriptor.usage = WGPUTextureUsage_RenderAttachment;
+        let target = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&target_descriptor));
+        let target_view = wgpu_packer::wgpuTextureCreateView(target, None);
+
+        let encoder_descriptor = zeroed::<WGPUCommandEncoderDescriptor>();
+        let encoder =
+            wgpu_packer::wgpuDeviceCreateCommandEncoder(device, Some(&encoder_descriptor));
+        let mut attachment = zeroed::<WGPURenderPassColorAttachment>();
+        attachment.view = target_view;
+        attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        attachment.loadOp = WGPULoadOp_Clear;
+        attachment.storeOp = WGPUStoreOp_Store;
+        let mut pass_descriptor = zeroed::<WGPURenderPassDescriptor>();
+        pass_descriptor.occlusionQuerySet = query_set;
+        pass_descriptor.colorAttachments = &attachment;
+        pass_descriptor.colorAttachmentCount = 1;
+        let pass = wgpu_packer::wgpuCommandEncoderBeginRenderPass(encoder, Some(&pass_descriptor));
+        assert!(!pass.is_null());
+        wgpu_packer::wgpuRenderPassEncoderBeginOcclusionQuery(pass, 0);
+        wgpu_packer::wgpuRenderPassEncoderEndOcclusionQuery(pass);
+        wgpu_packer::wgpuRenderPassEncoderEnd(pass);
+        wgpu_packer::wgpuCommandEncoderResolveQuerySet(encoder, query_set, 0, 1, resolved, 0);
+        wgpu_packer::wgpuCommandEncoderCopyBufferToBuffer(encoder, resolved, 0, readback, 0, 8);
+        let command_buffer = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+        assert!(!command_buffer.is_null());
+        wgpu_packer::wgpuQueueSubmit(queue, 1, &command_buffer);
+        wgpu_packer::wgpuDevicePoll(device, true, None);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        assert_eq!(
+            map_and_wait(device, readback, WGPUMapMode_Read, 256),
+            WGPUMapAsyncStatus_Success
+        );
+        let mut value = [u32::MAX; 1];
+        assert_eq!(
+            wgpu_packer::wgpuBufferReadMappedRange(
+                readback,
+                0,
+                value.as_mut_ptr() as *mut core::ffi::c_void,
+                4
+            ),
+            WGPUStatus_Success
+        );
+        assert_eq!(value[0], 0, "no draw: no sample passed");
+        wgpu_packer::wgpuBufferUnmap(readback);
+
+        // Destroyed: the handle stays, and keeps telling what it was.
+        wgpu_packer::wgpuQuerySetDestroy(query_set);
+        assert_eq!(wgpu_packer::wgpuQuerySetGetCount(query_set), 1);
+        assert_eq!(wgpu_packer::wgpuQuerySetGetType(query_set), WGPUQueryType_Occlusion);
+
+        wgpu_packer::wgpuQuerySetRelease(query_set);
+        wgpu_packer::wgpuTextureViewRelease(target_view);
+        wgpu_packer::wgpuTextureRelease(target);
+        wgpu_packer::wgpuBufferRelease(readback);
+        wgpu_packer::wgpuBufferRelease(resolved);
+        wgpu_packer::wgpuCommandBufferRelease(command_buffer);
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// Buffer and texture copies: two rows uploaded at a 256-byte pitch land
+/// in the texels of a texture, and a texture-to-buffer copy reads them
+/// back at the same pitch.
+#[test]
+fn buffer_and_texture_copies_round_trip() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+
+        let mut texture_descriptor = texture_descriptor_defaults();
+        texture_descriptor.size.width = 2;
+        texture_descriptor.size.height = 2;
+        texture_descriptor.size.depthOrArrayLayers = 1;
+        texture_descriptor.format = WGPUTextureFormat_RGBA8Unorm;
+        texture_descriptor.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc;
+        let texture =
+            wgpu_packer::wgpuDeviceCreateTexture(device, Some(&texture_descriptor));
+        assert!(!texture.is_null());
+
+        const PITCH: usize = 256;
+        let upload = create_buffer(device, 512, WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc);
+        let readback = create_buffer(
+            device,
+            512,
+            WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst,
+        );
+        let row_0: [u8; 4] = [1, 2, 3, 4];
+        let row_1: [u8; 4] = [9, 10, 11, 12];
+        for (row, bytes) in [(0, &row_0), (PITCH, &row_1)] {
+            wgpu_packer::wgpuQueueWriteBuffer(
+                queue,
+                upload,
+                row as u64,
+                bytes.as_ptr() as *const core::ffi::c_void,
+                bytes.len(),
+            );
+        }
+
+        let encoder_descriptor = zeroed::<WGPUCommandEncoderDescriptor>();
+        let encoder =
+            wgpu_packer::wgpuDeviceCreateCommandEncoder(device, Some(&encoder_descriptor));
+        let copy_size = WGPUExtent3D {
+            width: 2,
+            height: 2,
+            depthOrArrayLayers: 1,
+        };
+        let buffer_info = |buffer: WGPUBuffer| WGPUTexelCopyBufferInfo {
+            layout: WGPUTexelCopyBufferLayout {
+                offset: 0,
+                bytesPerRow: PITCH as u32,
+                rowsPerImage: 2,
+            },
+            buffer,
+        };
+        let texture_info = WGPUTexelCopyTextureInfo {
+            texture,
+            mipLevel: 0,
+            origin: WGPUOrigin3D { x: 0, y: 0, z: 0 },
+            aspect: WGPUTextureAspect_All,
+        };
+        wgpu_packer::wgpuCommandEncoderCopyBufferToTexture(
+            encoder,
+            Some(&buffer_info(upload)),
+            Some(&texture_info),
+            Some(&copy_size),
+        );
+        wgpu_packer::wgpuCommandEncoderCopyTextureToBuffer(
+            encoder,
+            Some(&texture_info),
+            Some(&buffer_info(readback)),
+            Some(&copy_size),
+        );
+        let command_buffer = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+        wgpu_packer::wgpuQueueSubmit(queue, 1, &command_buffer);
+        wgpu_packer::wgpuDevicePoll(device, true, None);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        assert_eq!(
+            map_and_wait(device, readback, WGPUMapMode_Read, 512),
+            WGPUMapAsyncStatus_Success
+        );
+        for (row, expected) in [(0usize, &row_0), (PITCH, &row_1)] {
+            let mut copied = [0u8; 4];
+            assert_eq!(
+                wgpu_packer::wgpuBufferReadMappedRange(
+                    readback,
+                    row,
+                    copied.as_mut_ptr() as *mut core::ffi::c_void,
+                    copied.len()
+                ),
+                WGPUStatus_Success
+            );
+            assert_eq!(&copied, expected, "row at {row}");
+        }
+        wgpu_packer::wgpuBufferUnmap(readback);
+
+        wgpu_packer::wgpuBufferRelease(readback);
+        wgpu_packer::wgpuBufferRelease(upload);
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuCommandBufferRelease(command_buffer);
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// A trivial triangle pipeline drawing with `vertex_index`, and a 4x4
+/// RGBA target: the support of the pass oracles.
+unsafe fn triangle_pipeline_and_target(
+    device: WGPUDevice,
+) -> (WGPUShaderModule, WGPURenderPipeline, WGPUTexture, WGPUTextureView) {
+    const WGSL: &[u8] = b"@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 0.0), vec2<f32>(0.0, 0.5));
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }";
+    let mut source = zeroed::<WGPUShaderSourceWGSL>();
+    source.chain.sType = WGPUSType_ShaderSourceWGSL;
+    source.code = sv(WGSL);
+    let mut shader_descriptor = zeroed::<WGPUShaderModuleDescriptor>();
+    shader_descriptor.nextInChain = &mut source.chain;
+    let shader = wgpu_packer::wgpuDeviceCreateShaderModule(device, Some(&shader_descriptor));
+
+    let mut target_state = zeroed::<WGPUColorTargetState>();
+    target_state.format = WGPUTextureFormat_RGBA8Unorm;
+    let mut fragment = zeroed::<WGPUFragmentState>();
+    fragment.module = shader;
+    fragment.entryPoint = sv(b"fs");
+    fragment.targets = &target_state;
+    fragment.targetCount = 1;
+    let mut pipeline_descriptor = zeroed::<WGPURenderPipelineDescriptor>();
+    pipeline_descriptor.vertex.module = shader;
+    pipeline_descriptor.vertex.entryPoint = sv(b"vs");
+    pipeline_descriptor.fragment = &mut fragment;
+    pipeline_descriptor.multisample.count = 1;
+    let pipeline = wgpu_packer::wgpuDeviceCreateRenderPipeline(device, Some(&pipeline_descriptor));
+    assert!(!pipeline.is_null(), "the triangle pipeline is created");
+
+    let mut texture_descriptor = texture_descriptor_defaults();
+    texture_descriptor.size.width = 4;
+    texture_descriptor.size.height = 4;
+    texture_descriptor.size.depthOrArrayLayers = 1;
+    texture_descriptor.format = WGPUTextureFormat_RGBA8Unorm;
+    texture_descriptor.usage = WGPUTextureUsage_RenderAttachment;
+    let texture = wgpu_packer::wgpuDeviceCreateTexture(device, Some(&texture_descriptor));
+    let view = wgpu_packer::wgpuTextureCreateView(texture, None);
+    assert!(!view.is_null());
+    (shader, pipeline, texture, view)
+}
+
+unsafe fn color_pass(encoder: WGPUCommandEncoder, view: WGPUTextureView) -> WGPURenderPassEncoder {
+    let mut attachment = zeroed::<WGPURenderPassColorAttachment>();
+    attachment.view = view;
+    // webgpu.h: 0 is a real slice, the undefined one is the sentinel.
+    attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    attachment.loadOp = WGPULoadOp_Clear;
+    attachment.storeOp = WGPUStoreOp_Store;
+    let mut pass_descriptor = zeroed::<WGPURenderPassDescriptor>();
+    pass_descriptor.colorAttachments = &attachment;
+    pass_descriptor.colorAttachmentCount = 1;
+    let pass = wgpu_packer::wgpuCommandEncoderBeginRenderPass(encoder, Some(&pass_descriptor));
+    assert!(!pass.is_null());
+    pass
+}
+
+/// A render bundle recorded with a draw replays on a render pass through
+/// `wgpuRenderPassEncoderExecuteBundles`, and the submission reports
+/// nothing.
+#[test]
+fn a_render_bundle_replays_on_a_render_pass() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+        let (shader, pipeline, texture, view) = triangle_pipeline_and_target(device);
+
+        let format = WGPUTextureFormat_RGBA8Unorm;
+        let mut bundle_descriptor = zeroed::<WGPURenderBundleEncoderDescriptor>();
+        bundle_descriptor.colorFormats = &format;
+        bundle_descriptor.colorFormatCount = 1;
+        bundle_descriptor.sampleCount = 1;
+        let bundle_encoder =
+            wgpu_packer::wgpuDeviceCreateRenderBundleEncoder(device, Some(&bundle_descriptor));
+        assert!(!bundle_encoder.is_null());
+        wgpu_packer::wgpuRenderBundleEncoderSetPipeline(bundle_encoder, pipeline);
+        wgpu_packer::wgpuRenderBundleEncoderDraw(bundle_encoder, 3, 1, 0, 0);
+        let bundle = wgpu_packer::wgpuRenderBundleEncoderFinish(bundle_encoder, None);
+        assert!(!bundle.is_null());
+        wgpu_packer::wgpuRenderBundleEncoderRelease(bundle_encoder);
+
+        let encoder_descriptor = zeroed::<WGPUCommandEncoderDescriptor>();
+        let encoder =
+            wgpu_packer::wgpuDeviceCreateCommandEncoder(device, Some(&encoder_descriptor));
+        let pass = color_pass(encoder, view);
+        wgpu_packer::wgpuRenderPassEncoderExecuteBundles(pass, 1, &bundle);
+        wgpu_packer::wgpuRenderPassEncoderEnd(pass);
+        let command_buffer = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+        assert!(!command_buffer.is_null());
+        wgpu_packer::wgpuQueueSubmit(queue, 1, &command_buffer);
+        wgpu_packer::wgpuDevicePoll(device, true, None);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        wgpu_packer::wgpuRenderBundleRelease(bundle);
+        wgpu_packer::wgpuCommandBufferRelease(command_buffer);
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        wgpu_packer::wgpuTextureViewRelease(view);
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuRenderPipelineRelease(pipeline);
+        wgpu_packer::wgpuShaderModuleRelease(shader);
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}
+
+/// The `maxDrawCount` chain caps a render pass: every draw beyond the cap
+/// is rejected with one validation error, the draws within it raise
+/// nothing. Without the chain the cap is the default of the header.
+#[test]
+fn max_draw_count_caps_the_draws_of_a_pass() {
+    unsafe {
+        let instance = common::make_instance();
+        let adapters = enumerate(instance);
+        let Some(&adapter) = adapters.first() else {
+            common::release_instance(instance);
+            return;
+        };
+        let (device, errors) = request_device_collecting_errors(adapter);
+        assert!(!device.is_null());
+        let queue = wgpu_packer::wgpuDeviceGetQueue(device);
+        let (shader, pipeline, texture, view) = triangle_pipeline_and_target(device);
+        assert_eq!(errors.count(), 0, "{}", errors.describe());
+
+        let encoder_descriptor = zeroed::<WGPUCommandEncoderDescriptor>();
+        let encoder =
+            wgpu_packer::wgpuDeviceCreateCommandEncoder(device, Some(&encoder_descriptor));
+
+        // A pass capped at one draw.
+        let mut cap = zeroed::<WGPURenderPassMaxDrawCount>();
+        cap.chain.sType = WGPUSType_RenderPassMaxDrawCount;
+        cap.maxDrawCount = 1;
+        let mut attachment = zeroed::<WGPURenderPassColorAttachment>();
+        attachment.view = view;
+        attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        attachment.loadOp = WGPULoadOp_Clear;
+        attachment.storeOp = WGPUStoreOp_Store;
+        let mut pass_descriptor = zeroed::<WGPURenderPassDescriptor>();
+        pass_descriptor.nextInChain = &mut cap.chain;
+        pass_descriptor.colorAttachments = &attachment;
+        pass_descriptor.colorAttachmentCount = 1;
+        let pass = wgpu_packer::wgpuCommandEncoderBeginRenderPass(encoder, Some(&pass_descriptor));
+        assert!(!pass.is_null());
+        wgpu_packer::wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+        wgpu_packer::wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+        assert_eq!(errors.count(), 0, "the first draw is within the cap");
+        wgpu_packer::wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+        assert_eq!(errors.count(), 1, "the second draw exceeds it");
+        assert_eq!(errors.last_type(), Some(WGPUErrorType_Validation));
+        wgpu_packer::wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+        assert_eq!(errors.count(), 2, "each draw beyond the cap is one error");
+        wgpu_packer::wgpuRenderPassEncoderEnd(pass);
+
+        // An indirect draw counts as one draw call, whatever it will draw.
+        let indirect = create_buffer(device, 16, WGPUBufferUsage_Indirect | WGPUBufferUsage_CopyDst);
+        let args: [u32; 4] = [3, 1, 0, 0];
+        wgpu_packer::wgpuQueueWriteBuffer(
+            queue,
+            indirect,
+            0,
+            args.as_ptr() as *const core::ffi::c_void,
+            std::mem::size_of_val(&args),
+        );
+        let pass = color_pass(encoder, view);
+        wgpu_packer::wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+        wgpu_packer::wgpuRenderPassEncoderDrawIndirect(pass, indirect, 0);
+        wgpu_packer::wgpuRenderPassEncoderDrawIndirect(pass, indirect, 0);
+        assert_eq!(errors.count(), 2, "the default cap is not reached");
+        wgpu_packer::wgpuRenderPassEncoderEnd(pass);
+
+        let command_buffer = wgpu_packer::wgpuCommandEncoderFinish(encoder, None);
+        assert!(!command_buffer.is_null());
+        wgpu_packer::wgpuQueueSubmit(queue, 1, &command_buffer);
+        wgpu_packer::wgpuDevicePoll(device, true, None);
+        assert_eq!(errors.count(), 2, "nothing more: {}", errors.describe());
+
+        wgpu_packer::wgpuBufferRelease(indirect);
+        wgpu_packer::wgpuCommandBufferRelease(command_buffer);
+        wgpu_packer::wgpuCommandEncoderRelease(encoder);
+        wgpu_packer::wgpuTextureViewRelease(view);
+        wgpu_packer::wgpuTextureRelease(texture);
+        wgpu_packer::wgpuRenderPipelineRelease(pipeline);
+        wgpu_packer::wgpuShaderModuleRelease(shader);
+        wgpu_packer::wgpuQueueRelease(queue);
+        wgpu_packer::wgpuDeviceRelease(device);
+        release_adapters(&adapters);
+        common::release_instance(instance);
+    }
+}

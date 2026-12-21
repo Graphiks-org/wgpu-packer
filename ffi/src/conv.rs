@@ -379,12 +379,13 @@ map_enum!(
     AutoFinish
 );
 
-/// Maps the DX12 shader-model cap. `WGPUDxcMaxShaderModel_Force32` and any
-/// value above V6_9 leave the choice to wgpu (the default token).
+/// Maps the DX12 shader-model cap. `WGPUDxcMaxShaderModel_V6_0` (the zero
+/// of a zero-initialized `WGPUInstanceExtras`), `_Force32` and any value
+/// outside the enumerators leave the choice to wgpu (the default token: the
+/// maximum of the DXC compiler in use); any other enumerator is a ceiling.
 fn map_dxc_max_shader_model(value: native::WGPUDxcMaxShaderModel) -> wgt::ForceShaderModelToken {
     use wgt::DxcShaderModel as SM;
     let model = match value {
-        native::WGPUDxcMaxShaderModel_V6_0 => SM::V6_0,
         native::WGPUDxcMaxShaderModel_V6_1 => SM::V6_1,
         native::WGPUDxcMaxShaderModel_V6_2 => SM::V6_2,
         native::WGPUDxcMaxShaderModel_V6_3 => SM::V6_3,
@@ -392,6 +393,8 @@ fn map_dxc_max_shader_model(value: native::WGPUDxcMaxShaderModel) -> wgt::ForceS
         native::WGPUDxcMaxShaderModel_V6_5 => SM::V6_5,
         native::WGPUDxcMaxShaderModel_V6_6 => SM::V6_6,
         native::WGPUDxcMaxShaderModel_V6_7 => SM::V6_7,
+        native::WGPUDxcMaxShaderModel_V6_8 => SM::V6_8,
+        native::WGPUDxcMaxShaderModel_V6_9 => SM::V6_9,
         _ => return wgt::ForceShaderModelToken::default(),
     };
     // SAFETY: the C caller asked for this cap explicitly; wgpu-types documents
@@ -1526,10 +1529,17 @@ pub fn write_adapter_info(out: &mut native::WGPUAdapterInfo, info: &wgt::Adapter
 pub fn map_features(features: &[native::WGPUFeatureName]) -> wgt::Features {
     let mut temp = wgt::Features::empty();
 
-    features.iter().for_each(|f| {
-        if let Some(feature) = map_feature(*f) {
+    features.iter().for_each(|f| match map_feature(*f) {
+        Some(feature) => {
             temp.insert(feature);
-        };
+        }
+        // A name with no wgpu 31.0.1 feature behind it (a standard name the
+        // engine does not have, or a feature the engine removed) cannot be
+        // requested. The consumer is told, not left to believe it got it:
+        // wgpuAdapterHasFeature answers false for such a name.
+        None => log::warn!(
+            "a required feature ({f:#010x}) has no equivalent in this wgpu build: it is not requested"
+        ),
     });
 
     temp
@@ -1956,6 +1966,21 @@ pub fn map_whole_size(size: u64) -> Option<u64> {
     }
 }
 
+/// One buffer binding of a bind group entry: a single buffer, or an element
+/// of a buffer array (`WGPUBindGroupEntryExtras.buffers`). Both follow
+/// `map_whole_size`: `WGPU_WHOLE_SIZE` binds up to the end of the buffer,
+/// any other size goes as is, 0 included.
+fn buffer_binding(
+    buffer: &crate::objects::WGPUBufferImpl,
+    entry: &native::WGPUBindGroupEntry,
+) -> wgc::binding_model::BufferBinding {
+    wgc::binding_model::BufferBinding {
+        buffer: buffer.inner.clone(),
+        offset: entry.offset,
+        size: map_whole_size(entry.size),
+    }
+}
+
 #[inline]
 pub fn map_bind_group_entry<'a>(
     entry: &'a native::WGPUBindGroupEntry,
@@ -2000,13 +2025,7 @@ pub fn map_bind_group_entry<'a>(
     if let Some(buffer) = unsafe { entry.buffer.as_ref() } {
         return wgc::binding_model::BindGroupEntry {
             binding: entry.binding,
-            resource: wgc::binding_model::BindingResource::Buffer(
-                wgc::binding_model::BufferBinding {
-                    buffer: buffer.inner.clone(),
-                    offset: entry.offset,
-                    size: map_whole_size(entry.size),
-                },
-            ),
+            resource: wgc::binding_model::BindingResource::Buffer(buffer_binding(buffer, entry)),
         };
     } else if let Some(sampler) = unsafe { entry.sampler.as_ref() } {
         return wgc::binding_model::BindGroupEntry {
@@ -2050,17 +2069,11 @@ pub fn map_bind_group_entry<'a>(
         } else if let Some(buffers) = unsafe { extras.buffers.as_ref() } {
             let arr = make_slice(buffers, extras.bufferCount)
                 .iter()
-                .map(|v| wgc::binding_model::BufferBinding {
-                    buffer: unsafe { v.as_ref() }
-                        .expect("invalid buffers for bind group entry extras")
-                        .inner
-                        .clone(),
-                    offset: entry.offset,
-                    size: if entry.size == 0 {
-                        None
-                    } else {
-                        Some(entry.size)
-                    },
+                .map(|v| {
+                    buffer_binding(
+                        unsafe { v.as_ref() }.expect("invalid buffers for bind group entry extras"),
+                        entry,
+                    )
                 })
                 .collect();
             return wgc::binding_model::BindGroupEntry {
@@ -3646,6 +3659,62 @@ mod tests {
         }
     }
 
+    /// Parity: every feature wgpu-types 31.0.1 defines (its two flag words:
+    /// the native and the web ones) is reachable from a header name, and
+    /// that name maps back to it.
+    #[test]
+    fn every_wgpu_feature_has_a_header_name() {
+        let mut checked = 0usize;
+        for webgpu_word in [false, true] {
+            let mut bits = if webgpu_word {
+                wgt::FeaturesWebGPU::all().bits()
+            } else {
+                wgt::FeaturesWGPU::all().bits()
+            };
+            assert_ne!(bits, 0);
+            while bits != 0 {
+                let bit = bits & bits.wrapping_neg();
+                bits ^= bit;
+                let feature = if webgpu_word {
+                    wgt::Features::from_parts(
+                        wgt::FeaturesWGPU::empty(),
+                        wgt::FeaturesWebGPU::from_bits_retain(bit),
+                    )
+                } else {
+                    wgt::Features::from_parts(
+                        wgt::FeaturesWGPU::from_bits_retain(bit),
+                        wgt::FeaturesWebGPU::empty(),
+                    )
+                };
+                checked += 1;
+                let names = features_to_native(feature);
+                assert!(!names.is_empty(), "{feature:?} has no header name");
+                assert!(
+                    names.iter().any(|name| map_feature(*name) == Some(feature)),
+                    "{feature:?}: its names {names:?} do not map back to it"
+                );
+            }
+        }
+        assert!(checked >= 60, "{checked} features walked");
+    }
+
+    /// Standard webgpu.h names with no wgpu 31.0.1 feature behind them (the
+    /// engine has no such capability): they are not requestable — left out
+    /// of the request, with a warning — and no device reports them.
+    #[test]
+    fn standard_names_without_a_wgpu_feature_are_not_requested() {
+        for name in [
+            native::WGPUFeatureName_TextureFormatsTier1,
+            native::WGPUFeatureName_TextureFormatsTier2,
+            native::WGPUFeatureName_SubgroupSizeControl,
+            native::WGPUFeatureName_TextureCompressionUnaligned,
+            native::WGPUFeatureName_AtomicVec2uMinMax,
+        ] {
+            assert_eq!(map_feature(name), None, "{name:#x}");
+            assert_eq!(map_features(&[name]), wgt::Features::empty());
+        }
+    }
+
     #[test]
     fn core_features_and_limits_is_mapped_faithfully() {
         assert!(
@@ -3754,5 +3823,111 @@ mod tests {
         ] {
             assert_eq!(to_native_texture_view_dimension(wgt_value), native_value);
         }
+    }
+
+    /// Every single-backend constant of wgpu.h: one bit each, and no two
+    /// of them share a bit (a shared bit makes one backend request another).
+    #[test]
+    fn instance_backend_constants_do_not_overlap() {
+        let singles = [
+            ("Vulkan", native::WGPUInstanceBackend_Vulkan),
+            ("GL", native::WGPUInstanceBackend_GL),
+            ("Metal", native::WGPUInstanceBackend_Metal),
+            ("DX12", native::WGPUInstanceBackend_DX12),
+            ("BrowserWebGPU", native::WGPUInstanceBackend_BrowserWebGPU),
+            ("Noop", native::WGPUInstanceBackend_Noop),
+        ];
+        for (name, bits) in singles {
+            assert_ne!(bits, 0, "{name} must not be the All value");
+            assert!(
+                bits.is_power_of_two(),
+                "{name} is one bit, got {bits:#x}"
+            );
+        }
+        for (i, (name_a, a)) in singles.iter().enumerate() {
+            for (name_b, b) in singles.iter().skip(i + 1) {
+                assert_eq!(a & b, 0, "{name_a} and {name_b} share a bit");
+            }
+        }
+    }
+
+    /// Each single-backend request maps to that backend only, `All` (zero)
+    /// to every backend wgpu compiles in.
+    #[test]
+    fn instance_backend_flags_map_each_backend_alone() {
+        use wgt::Backends as B;
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_Vulkan),
+            B::VULKAN
+        );
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_GL),
+            B::GL
+        );
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_Metal),
+            B::METAL
+        );
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_DX12),
+            B::DX12
+        );
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_BrowserWebGPU),
+            B::BROWSER_WEBGPU
+        );
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_Noop),
+            B::NOOP
+        );
+        assert_eq!(
+            map_instance_backend_flags(native::WGPUInstanceBackend_All),
+            B::all()
+        );
+        assert_eq!(
+            map_instance_backend_flags(
+                native::WGPUInstanceBackend_Vulkan | native::WGPUInstanceBackend_GL
+            ),
+            B::VULKAN | B::GL
+        );
+    }
+
+    /// `WGPUDxcMaxShaderModel`: V6_1 to V6_9 each force that ceiling on the
+    /// DX12 adapter's features; V6_0 (the zero of a zero-initialized
+    /// `WGPUInstanceExtras`), Force32 and any value outside the enumerators
+    /// leave the compiler's own maximum.
+    #[test]
+    fn dxc_max_shader_model_zero_is_no_ceiling() {
+        use wgt::DxcShaderModel as SM;
+        type Token = wgt::ForceShaderModelToken;
+        assert_eq!(
+            map_dxc_max_shader_model(native::WGPUDxcMaxShaderModel_V6_0),
+            Token::default()
+        );
+        for (value, model) in [
+            (native::WGPUDxcMaxShaderModel_V6_1, SM::V6_1),
+            (native::WGPUDxcMaxShaderModel_V6_2, SM::V6_2),
+            (native::WGPUDxcMaxShaderModel_V6_3, SM::V6_3),
+            (native::WGPUDxcMaxShaderModel_V6_4, SM::V6_4),
+            (native::WGPUDxcMaxShaderModel_V6_5, SM::V6_5),
+            (native::WGPUDxcMaxShaderModel_V6_6, SM::V6_6),
+            (native::WGPUDxcMaxShaderModel_V6_7, SM::V6_7),
+            (native::WGPUDxcMaxShaderModel_V6_8, SM::V6_8),
+            (native::WGPUDxcMaxShaderModel_V6_9, SM::V6_9),
+        ] {
+            assert_eq!(
+                map_dxc_max_shader_model(value).get(),
+                Some(model),
+                "{value:?} is a ceiling"
+            );
+        }
+        assert_eq!(
+            map_dxc_max_shader_model(native::WGPUDxcMaxShaderModel_Force32),
+            Token::default()
+        );
+        assert_eq!(
+            map_dxc_max_shader_model(42 as native::WGPUDxcMaxShaderModel),
+            Token::default()
+        );
     }
 }

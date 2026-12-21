@@ -1,10 +1,4 @@
-use std::{
-    ffi::c_void,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::{ffi::c_void, sync::Arc};
 use crate::utils::str_into_string_view;
 use wgc::resource;
 
@@ -49,6 +43,10 @@ unsafe fn mapped_range(
         }
         _ => Some(size as u64),
     };
+    // Through the buffer's gate (cf. MappingGate): no mapping-changing call
+    // of the packer interleaves with the engine's read of the map state.
+    let gate = buffer.data.mapping_gate.clone();
+    let _permit = gate.read_permit();
     catch_unwind_contained(fn_ident, || {
         buffer
             .inner
@@ -133,11 +131,17 @@ pub unsafe extern "C" fn wgpuBufferDestroy(buffer: native::WGPUBuffer) {
         (),
         || {
 
-        let (inner, map_state) = {
+        let (inner, map_state, gate) = {
             let buffer = buffer.as_ref().expect("invalid buffer");
-            (&buffer.inner, buffer.data.map_state.clone())
+            (
+                &buffer.inner,
+                buffer.data.map_state.clone(),
+                buffer.data.mapping_gate.clone(),
+            )
         };
         // Per spec, no error to report. Even calling destroy multiple times is valid.
+        // Through the buffer's gate (cf. MappingGate).
+        let _permit = gate.write_permit();
         inner.destroy();
         // Destroy invalidates the mapping (aborts a pending map via callback).
         *map_state.lock() = native::WGPUBufferMapState_Unmapped;
@@ -242,12 +246,13 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
         native::WGPUFuture { id: 0 },
         || {
 
-        let (inner, instance, map_state, queue_timeline_id) = {
+        let (inner, instance, map_state, gate, queue_timeline_id) = {
             let buffer = buffer.as_ref().expect("invalid buffer");
             (
                 &buffer.inner,
                 &buffer.instance.instance,
                 buffer.data.map_state.clone(),
+                buffer.data.mapping_gate.clone(),
                 buffer.data.queue_timeline_id,
             )
         };
@@ -256,6 +261,14 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
         let map_state_in_callback = map_state.clone();
+
+        // Everything a consumer can get wrong is checked BEFORE the future
+        // exists: a refused call leaves no pending future behind.
+        let map_mode: wgt::MapMode = match mode as native::WGPUMapMode {
+            native::WGPUMapMode_Write => wgt::MapMode::Write,
+            native::WGPUMapMode_Read => wgt::MapMode::Read,
+            _ => panic!("invalid map mode"),
+        };
 
         // Packer-side future (timeline: queue of the creating device). The
         // internal wgc closure updates the map state then completes the future;
@@ -272,21 +285,24 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
         let callback_for_op = callback;
         let userdata_for_op = userdata;
 
-        // A synchronous rejection (or a device with no queue) resolves the
-        // mapping before `map_async` returns. The completion is then held
-        // back until the Capture guard is released, so the C callback never
-        // runs inside the guarded engine call.
-        let in_sync_call = Arc::new(AtomicBool::new(true));
-        let deferred: Arc<parking_lot::Mutex<Option<crate::future::Payload>>> =
-            Arc::new(parking_lot::Mutex::new(None));
-        let in_sync_call_in_callback = in_sync_call.clone();
-        let deferred_in_callback = deferred.clone();
+        // The state goes to Pending BEFORE the call, and nothing is written
+        // after it: wgpu-core registers the mapping inside `map_async`, and
+        // any device poll (another thread's included) may complete it from
+        // then on — that completion writes the final state.
+        // Through the buffer's gate (cf. MappingGate): the mapping request
+        // does not interleave with a mapped-range read of another thread.
+        // Held until the return: wgpu-core may report a refusal to the
+        // consumer's error handler meanwhile, which re-enters freely.
+        let _permit = gate.write_permit();
+        let state_before = *map_state.lock();
+        *map_state.lock() = native::WGPUBufferMapState_Pending;
 
-        let map_mode: wgt::MapMode = match mode as native::WGPUMapMode {
-            native::WGPUMapMode_Write => wgt::MapMode::Write,
-            native::WGPUMapMode_Read => wgt::MapMode::Read,
-            _ => panic!("invalid map mode"),
-        };
+        // A completion that arrives before `map_async` returns (a rejection
+        // on the spot, or a poll racing the call) is handed back to the
+        // caller below, so the C callback never runs inside the guarded
+        // engine call. One mutex decides: no completion is left behind.
+        let handoff = Arc::new(crate::future::CallHandoff::new());
+        let handoff_in_callback = handoff.clone();
 
         let operation = Some(Box::new(move |result: resource::BufferAccessResult| {
             // State tracked packer-side (wgpuBufferGetMapState): kept in sync with
@@ -320,11 +336,10 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
                 );
             });
 
-            if in_sync_call_in_callback.load(Ordering::SeqCst) {
-                *deferred_in_callback.lock() = Some(payload);
-            } else {
-                crate::future::complete(future_id, payload);
-            }
+            handoff_in_callback.complete_with(
+                |payload| crate::future::complete(future_id, payload),
+                payload,
+            );
         }) as resource::BufferMapCallback);
 
         let submitted = capture_engine_call(|| {
@@ -340,18 +355,21 @@ pub unsafe extern "C" fn wgpuBufferMapAsync(
                 operation,
             )
         });
-        in_sync_call.store(false, Ordering::SeqCst);
 
         // wgpu-core's `map_async` contract: "callback is guaranteed to be
         // called, regardless of the outcome" — on a synchronous rejection it
         // calls the callback with Err BEFORE returning and routes the same
         // error to the device; the Capture guard absorbs that second report,
         // so the C callback stays the single delivery channel (webgpu.h).
-        // A queued mapping has not completed: the state is Pending.
-        if let Some(payload) = deferred.lock().take() {
+        // The engine then changed nothing: the mapping of the buffer is what
+        // it was before the call (a mapped buffer stays Mapped), not the
+        // Unmapped the rejected callback wrote.
+        if submitted.is_none() {
+            *map_state.lock() = state_before;
+        }
+
+        if let Some(payload) = handoff.release() {
             crate::future::complete(future_id, payload);
-        } else if submitted.is_some() {
-            *map_state.lock() = native::WGPUBufferMapState_Pending;
         }
 
         native::WGPUFuture { id: future_id }
@@ -366,13 +384,21 @@ pub unsafe extern "C" fn wgpuBufferUnmap(buffer: native::WGPUBuffer) {
         (),
         || {
 
-        let (inner, map_state) = {
+        let (inner, map_state, gate) = {
             let buffer = buffer.as_ref().expect("invalid buffer");
-            (&buffer.inner, buffer.data.map_state.clone())
+            (
+                &buffer.inner,
+                buffer.data.map_state.clone(),
+                buffer.data.mapping_gate.clone(),
+            )
         };
 
         // Per the WebGPU spec, unmap raises no error: it only resolves any
-        // pending mapping with MapAborted.
+        // pending mapping with MapAborted. Through the buffer's gate (cf.
+        // MappingGate): held until the return — wgpu-core fires that
+        // pending callback with its own locks released, and the consumer's
+        // callback re-enters freely.
+        let _permit = gate.write_permit();
         inner.unmap();
         *map_state.lock() = native::WGPUBufferMapState_Unmapped;
         },
