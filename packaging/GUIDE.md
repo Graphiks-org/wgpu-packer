@@ -21,7 +21,7 @@ shasum -a 256 -c SHA256SUMS
 The archive's `manifest.json` carries `wgpu.crates` and `wgpu.headersRevision`:
 the file name only contains the crates version, not the headers version.
 
-A published release is immutable. For a fix, a new release `v31.0.1.1` is
+A published release is immutable. For a fix, a new release `v31.0.1.2` is
 published; the old one remains downloadable.
 
 The publishing workflow never overwrites an existing file: it therefore
@@ -414,7 +414,7 @@ native equivalent):
 
 ## 6. Unimplemented functions
 
-None in v31.0.1.0: every function declared in webgpu.h and wgpu.h is
+None in v31.0.1.1: every function declared in webgpu.h and wgpu.h is
 implemented, and no exported symbol raises `unimplemented!()`. A stub
 coming back is caught twice: `tests/test_unimplemented.py` fails on any
 `unimplemented!()` body in `ffi/src`, and the header/symbol audit
@@ -430,6 +430,8 @@ Note:
 
 ## 7. Versioning
 
-`<wgpu-major>.<minor>.<patch>.<packer>` — e.g. `31.0.1.0` = wgpu 31.0.1,
-packer revision 0. Enums/flags are reserved for ray tracing, video and
+`<wgpu-major>.<minor>.<patch>.<packer>` — e.g. `31.0.1.1` = wgpu 31.0.1,
+packer revision 1. A packer revision may carry a patch of a wgpu crate
+(`patches/` in the repository): `31.0.1.1` patches `wgpu-hal` so that a
+device opens on the iOS Simulator. Enums/flags are reserved for ray tracing, video and
 advanced queries (non-breaking additions).

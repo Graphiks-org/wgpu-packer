@@ -15,11 +15,17 @@ The archive name is `wgpu-<WGPU_VERSION>.<PACKER_VERSION>-<kotlinTarget>-<linkag
 |---|---|---|
 | wgpu crates (`wgpu-core`, `wgpu-hal`, `naga`) | `WGPU_VERSION` + reset `PACKER_VERSION=0` | `30.0.2.0` → `31.0.1.0` |
 | `webgpu.h` revision (ABI) | edit `WEBGPU_HEADERS_REVISION` + reset `PACKER_VERSION=0` | `31.0.1.0` → `31.0.1.0` (new `headersRevision`) |
-| Bug in this packer's Rust (`ffi/`, `scripts/`, `targets/`) | `PACKER_VERSION` +1 | `31.0.1.0` → `31.0.1.1` |
+| Bug in this packer's Rust (`ffi/`, `scripts/`, `targets/`) | `PACKER_VERSION` +1 | `31.0.1.1` → `31.0.1.2` |
+| A patch carried against a wgpu crate (`patches/`) | `PACKER_VERSION` +1 | `31.0.1.0` → `31.0.1.1` |
 
 To republish after a fix: increment `PACKER_VERSION` in `wgpu-pin.env`, push
 a tag `v<WGPU_VERSION>.<PACKER_VERSION>`. **Never reuse an existing tag**: a
 published release is immutable, and consumers pin its SHA256.
+
+A wgpu crate may be patched when a defect in it cannot wait for upstream:
+the patch, the vendored crate it builds and its dated note live under
+`patches/` and `vendor/` (`patches/README.md`). The crates version stays the
+one `WGPU_VERSION` names; `PACKER_VERSION` moves.
 
 Each packaged archive carries a `manifest.json` recording both `wgpu.crates`
 and `wgpu.headersRevision`, since the file name only carries the crates version.
@@ -61,7 +67,7 @@ triples.
 
 ```bash
 bash scripts/build-target.sh macosArm64
-bash scripts/package.sh macosArm64 static  # -> dist/wgpu-31.0.1.0-macosArm64-static.tar.gz
+bash scripts/package.sh macosArm64 static  # -> dist/wgpu-31.0.1.1-macosArm64-static.tar.gz
 ```
 
 Android targets require `NDK_HOME` pointing at NDK 28 or newer: NDK 28 is

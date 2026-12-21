@@ -17,9 +17,9 @@ private class AdapterHolder {
 }
 
 fun main() {
-    // build.rs packs 31.0.1.0 MSB-first.
-    check(wgpuGetVersion() == 0x1F000100u) {
-        "wgpuGetVersion returned ${wgpuGetVersion()}, expected 0x1F000100"
+    // build.rs packs 31.0.1.1 MSB-first.
+    check(wgpuGetVersion() == 0x1F000101u) {
+        "wgpuGetVersion returned ${wgpuGetVersion()}, expected 0x1F000101"
     }
 
     val instance = wgpuCreateInstance(null)

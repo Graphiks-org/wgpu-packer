@@ -4,6 +4,23 @@ All notable changes to wgpu-packer are documented in this file.
 
 ## [Unreleased]
 
+## [31.0.1.1] - 2026-12-21
+
+### Fixed
+
+- The iOS Simulator no longer aborts at device open. wgpu-hal 31.0.1 probes, at every Metal device open, whether the device executes GPU-generated render indirect command buffers, and the simulator's device aborts the process instead of failing the probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:...] failed assertion 'not supported in the simulator'`): every device request there died. A patch of wgpu-hal excludes Simulator binaries from the probe, so multi-draws on the simulator keep the per-draw indirect loop. The wgpu4k simulator suites found it; no host oracle could.
+
+### Added
+
+- `patches/`: a wgpu crate can be patched when a defect in it cannot wait for upstream. A patch is carried as a vendored copy of its crate (`vendor/`: the published archive of the locked version plus the patches that name it, its SHA-256 recorded in `vendor/sources.lock.json`) which `[patch.crates-io]` compiles in place of the registry crate. `scripts/vendor-patched-crate.sh` materializes it; `tests/test_patches.py` refuses any other difference. `patches/001-wgpu-hal-skip-render-icb-probe-on-simulator.patch` is the first one (reason, target and planned removal in `patches/README.md`).
+- `oracle_ios_simulator`: the CI runs every test target of the crate on an iOS Simulator. `scripts/test-ios-simulator.sh` builds them for `aarch64-apple-ios-sim` and spawns the executables on a booted simulator.
+
+### Changed
+
+- `PACKER_VERSION` 0 → 1 (`31.0.1.1`, `0x1F000101`); the wgpu crates stay at 31.0.1.
+
+## [31.0.1.0] - 2026-12-21
+
 ### Changed
 
 - `WGPUFeatureName_CoreFeaturesAndLimits` is reported only by the adapters that support it (wgpu 31 parity), instead of unconditionally: a device request naming it is refused on an adapter that does not report it.
