@@ -49,6 +49,9 @@ class CI(unittest.TestCase):
         self.assertIn("simctl boot ", script)
         self.assertIn("simctl spawn ", script)
         self.assertIn("--no-run", script)
+        # The CI forces cargo's colour on: its codes precede the executable
+        # lines, so the script must ask for plain text itself.
+        self.assertIn("CARGO_TERM_COLOR=never", script)
 
     def test_release_workflow_gated_on_tag_and_build(self):
         # Publication lives in its own workflow now, triggered by the `build`

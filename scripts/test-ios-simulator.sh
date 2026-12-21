@@ -50,7 +50,10 @@ fi
 echo "simulator: $udid ($state)"
 xcrun simctl bootstatus "$udid" -b > /dev/null
 
-if ! cargo test --locked -p wgpu-packer-ffi --target "$target" --no-run > "$build" 2>&1; then
+# The executable paths are read from this output: colour codes would precede
+# the lines (the CI forces them on), so cargo writes plain text here whatever
+# the environment says.
+if ! CARGO_TERM_COLOR=never CARGO_TERM_PROGRESS_WHEN=never cargo test --locked -p wgpu-packer-ffi --target "$target" --no-run > "$build" 2>&1; then
   tail -n 40 "$build"
   exit 1
 fi
@@ -60,7 +63,7 @@ while IFS= read -r executable; do
   count=$((count + 1))
   echo "== $executable"
   xcrun simctl spawn "$udid" "$root/$executable" || status=1
-done < <(grep -E '^ *Executable ' "$build" | grep -oE 'target/[^)]+' | sort)
+done < <(grep -oE 'Executable [^(]+\(target/[^)]+\)' "$build" | grep -oE 'target/[^)]+' | sort)
 if [ "$count" -eq 0 ]; then
   echo "no test executable was built for $target" >&2
   exit 1
