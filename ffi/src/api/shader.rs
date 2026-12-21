@@ -31,12 +31,9 @@ pub unsafe extern "C" fn wgpuShaderModuleRelease(shader_module: native::WGPUShad
     )
 }
 
-/// Reports the diagnostics produced when this module was created
-/// (webgpu.h `wgpuShaderModuleGetCompilationInfo`).
-///
-/// wgpu-core hands the creation error out once, at creation; the module keeps
-/// it (see `WGPUShaderModuleImpl::messages`). A module that compiled cleanly
-/// reports an empty message list with `Success`.
+/// Reports the diagnostics wgpu-core kept on the module at creation
+/// (webgpu.h `wgpuShaderModuleGetCompilationInfo`). A module that compiled
+/// cleanly reports an empty message list with `Success`.
 #[no_mangle]
 pub unsafe extern "C" fn wgpuShaderModuleGetCompilationInfo(
     shader_module: native::WGPUShaderModule,
@@ -53,30 +50,50 @@ pub unsafe extern "C" fn wgpuShaderModuleGetCompilationInfo(
         let callback = callback_info.callback.expect("invalid callback");
         let userdata = new_userdata!(callback_info);
 
-        // Synchronous resolution: the diagnostics are already known.
+        // The payload must be Send, and raw pointers are not: carry plain values
+        // and build the C structs inside the closure. A message without a
+        // source location reports every position as 0.
+        let messages: Vec<(String, native::WGPUCompilationMessageType, u64, u64, u64, u64)> =
+            match &shader_module.inner {
+                Some(inner) => inner
+                    .compilation_info()
+                    .messages
+                    .iter()
+                    .map(|m| {
+                        let (line, pos, offset, length) = match m.location {
+                            Some(location) => (
+                                u64::from(location.line_number),
+                                u64::from(location.line_position),
+                                u64::from(location.offset),
+                                u64::from(location.length),
+                            ),
+                            None => (0, 0, 0, 0),
+                        };
+                        let message_type = match m.message_type {
+                            wgt::CompilationMessageType::Error => {
+                                native::WGPUCompilationMessageType_Error
+                            }
+                            wgt::CompilationMessageType::Warning => {
+                                native::WGPUCompilationMessageType_Warning
+                            }
+                            wgt::CompilationMessageType::Info => {
+                                native::WGPUCompilationMessageType_Info
+                            }
+                        };
+                        (m.message.clone(), message_type, line, pos, offset, length)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+
+        // Synchronous resolution: the diagnostics are already known. The
+        // future is registered once everything is in hand: a call that does
+        // not reach this point leaves no pending future behind.
         let future_id = crate::future::register(
-            &shader_module.context,
+            &shader_module.instance.instance,
             callback_info.mode,
             crate::future::Source::Cpu,
         );
-
-        // The payload must be Send, and raw pointers are not: carry plain values
-        // and build the C structs inside the closure.
-        let messages: Vec<(String, native::WGPUCompilationMessageType, u64, u64, u64, u64)> =
-            shader_module
-                .messages
-                .iter()
-                .map(|m| {
-                    (
-                        m.message.clone(),
-                        m.message_type,
-                        m.line_num,
-                        m.line_pos,
-                        m.offset,
-                        m.length,
-                    )
-                })
-                .collect();
 
         crate::future::complete(
             future_id,
@@ -86,8 +103,7 @@ pub unsafe extern "C" fn wgpuShaderModuleGetCompilationInfo(
                     .map(|(text, kind, line, pos, offset, length)| native::WGPUCompilationMessage {
                         nextInChain: std::ptr::null_mut(),
                         message: str_into_string_view(text),
-                        type_: *kind,
-                        lineNum: *line,
+                        type_: *kind,                        lineNum: *line,
                         linePos: *pos,
                         offset: *offset,
                         length: *length,

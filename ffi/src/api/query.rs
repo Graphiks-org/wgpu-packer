@@ -11,14 +11,11 @@ pub unsafe extern "C" fn wgpuQuerySetDestroy(query_set: native::WGPUQuerySet) {
         (),
         || {
 
-        let (query_set_id, context) = {
-            let query_set = query_set.as_ref().expect("query set");
-            (query_set.id, &query_set.context)
-        };
+        let query_set = query_set.as_ref().expect("query set");
 
         // Destroy, not drop: the handle stays alive until the consumer releases
         // it, exactly like wgpuTextureDestroy (wgpu-core keeps the two apart).
-        context.query_set_destroy(query_set_id);
+        query_set.inner.destroy();
         },
     )
 }

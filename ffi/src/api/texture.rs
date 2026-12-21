@@ -5,7 +5,6 @@ use std::{
 use crate::utils::string_view_into_label;
 
 use crate::conv;
-use crate::error::*;
 use crate::native;
 use crate::objects::*;
 
@@ -21,10 +20,7 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
         std::ptr::null(),
         || {
 
-        let (texture_id, context, error_sink) = {
-            let texture = texture.as_ref().expect("invalid texture");
-            (texture.id, &texture.context, &texture.error_sink)
-        };
+        let texture = texture.as_ref().expect("invalid texture");
 
         let desc = match descriptor {
             Some(descriptor) => wgc::resource::TextureViewDescriptor {
@@ -48,18 +44,27 @@ pub unsafe extern "C" fn wgpuTextureCreateView(
                         _ => Some(descriptor.arrayLayerCount),
                     },
                 },
+                // The chained WGPUTextureComponentSwizzleDescriptor is
+                // relayed as is; absent or Undefined components mean the
+                // identity swizzle. wgpu-core validates the feature itself.
+                swizzle: match unsafe {
+                    crate::utils::chain_entry::<native::WGPUTextureComponentSwizzleDescriptor>(
+                        descriptor.nextInChain,
+                        native::WGPUSType_TextureComponentSwizzleDescriptor,
+                    )
+                } {
+                    Some(chained) => conv::map_texture_component_swizzle(&chained.swizzle),
+                    None => wgt::TextureComponentSwizzle::default(),
+                },
             },
             None => wgc::resource::TextureViewDescriptor::default(),
         };
 
-        let (texture_view_id, error) = context.texture_create_view(texture_id, &desc, None);
-        if let Some(cause) = error {
-            handle_error(error_sink, cause, None, "wgpuTextureCreateView");
-        }
+        // Validation errors are routed by wgpu-core to the device error bridge.
+        let texture_view = texture.inner.create_view(&desc);
 
         Arc::into_raw(Arc::new(WGPUTextureViewImpl {
-            context: context.clone(),
-            id: texture_view_id,
+            inner: texture_view,
         }))
         },
     )
@@ -72,13 +77,10 @@ pub unsafe extern "C" fn wgpuTextureDestroy(texture: native::WGPUTexture) {
         (),
         || {
 
-        let (texture_id, context) = {
-            let texture = texture.as_ref().expect("invalid texture");
-            (texture.id, &texture.context)
-        };
+        let texture = texture.as_ref().expect("invalid texture");
 
         // Per spec, no error to report. Even calling destroy multiple times is valid.
-        context.texture_destroy(texture_id);
+        texture.inner.destroy();
         },
     )
 }
@@ -174,10 +176,17 @@ pub unsafe extern "C" fn wgpuTextureGetTextureBindingViewDimension(
         0,
         || {
 
-        // Resolved at creation packer-side (explicit chained value or derivation
-        // rule): wgc 30 does not expose this concept (gfx-rs/wgpu#7428).
+        // The chained webgpu.h WGPUTextureBindingViewDimension is relayed to
+        // wgpu-core, which keeps a resolved dimension only on adapters
+        // without the arbitrary binding view dimensions capability (GLES
+        // class). Elsewhere, and for a texture whose creation failed, the
+        // value resolved packer-side at creation is reported.
         let texture = texture.as_ref().expect("invalid texture");
-        texture.data.texture_binding_view_dimension
+        texture
+            .inner
+            .texture_binding_view_dimension()
+            .map(conv::to_native_texture_view_dimension)
+            .unwrap_or(texture.data.texture_binding_view_dimension)
         },
     )
 }
@@ -222,9 +231,8 @@ pub unsafe extern "C" fn wgpuTextureGetNativeMetalTexture(
         #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "metal"))]
         {
             let texture = texture.as_ref().expect("invalid texture");
-            let hal_texture = texture
-                .context
-                .texture_as_hal::<hal::api::Metal>(texture.id);
+            let hal_texture =
+                unsafe { texture.inner.clone().as_hal::<hal::api::Metal>() };
             if let Some(hal_texture) = hal_texture {
                 return hal_texture.raw_handle() as *const _ as *mut c_void;
             }
@@ -287,6 +295,21 @@ pub unsafe extern "C" fn wgpuTextureViewRelease(texture_view: native::WGPUTextur
 
         assert!(!texture_view.is_null(), "invalid texture");
         Arc::decrement_strong_count(texture_view);
+        },
+    )
+}
+
+/// Marks the whole texture as already initialized: wgpu skips its lazy
+/// zero-initialization. The caller guarantees the content is initialized.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuTextureMarkExternallyInitialized(texture: native::WGPUTexture) {
+    crate::ffi_utils::contain_entry(
+        "wgpuTextureMarkExternallyInitialized",
+        (),
+        || {
+
+        let texture = texture.as_ref().expect("invalid texture");
+        unsafe { texture.inner.mark_externally_initialized() };
         },
     )
 }
