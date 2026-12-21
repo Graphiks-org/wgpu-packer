@@ -1,32 +1,12 @@
-diff -ruN a/src/metal/adapter.rs b/src/metal/adapter.rs
+diff -ruN a/wgpu-hal-31.0.1/src/metal/adapter.rs b/wgpu-hal-31.0.1/src/metal/adapter.rs
 --- /src/metal/adapter.rs	2006-07-24 03:21:28
-+++ /src/metal/adapter.rs	2026-12-21 09:49:44
-@@ -46,7 +46,9 @@
- ) -> bool {
-     let tier1_mac =
-         os_type == super::OsType::Macos && argument_buffers == Some(MTLArgumentBuffersTier::Tier1);
--    !is_virtual && !tier1_mac
-+    // The Simulator's Metal device aborts the process when an indirect
-+    // command buffer is created instead of letting the probe fail.
-+    !is_virtual && !tier1_mac && !cfg!(target_abi = "sim")
- }
- 
- /// Maximum number of command buffers for `MTLCommandQueue`s that we create.
-@@ -2044,8 +2046,15 @@
-         let tier2 = Some(MTLArgumentBuffersTier::Tier2);
-         assert!(!render_icb_probe_allowed(false, OsType::Macos, tier1));
-         assert!(render_icb_probe_allowed(false, OsType::Macos, tier2));
--        assert!(render_icb_probe_allowed(false, OsType::Ios, tier1));
--        assert!(render_icb_probe_allowed(false, OsType::Ios, tier2));
-+        // The Simulator is excluded wherever the test runs.
-+        assert_eq!(
-+            render_icb_probe_allowed(false, OsType::Ios, tier1),
-+            !cfg!(target_abi = "sim")
-+        );
-+        assert_eq!(
-+            render_icb_probe_allowed(false, OsType::Ios, tier2),
-+            !cfg!(target_abi = "sim")
-+        );
-         assert!(!render_icb_probe_allowed(true, OsType::Macos, tier2));
-         assert!(!render_icb_probe_allowed(true, OsType::Ios, tier2));
-     }
++++ /src/metal/adapter.rs	2026-12-21 18:19:02
+@@ -874,6 +874,8 @@
+         // front; see `render_icb_probe_allowed`.
+         let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
+         let indirect_command_buffers_rendering = probe_allowed
++            // MTLSimDevice aborts on `newIndirectCommandBufferWithDescriptor`
++            && !cfg!(target_abi = "sim")
+             && available!(
+                 macos = 10.15,
+                 ios = 13.0,

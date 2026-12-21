@@ -46,9 +46,7 @@ fn render_icb_probe_allowed(
 ) -> bool {
     let tier1_mac =
         os_type == super::OsType::Macos && argument_buffers == Some(MTLArgumentBuffersTier::Tier1);
-    // The Simulator's Metal device aborts the process when an indirect
-    // command buffer is created instead of letting the probe fail.
-    !is_virtual && !tier1_mac && !cfg!(target_abi = "sim")
+    !is_virtual && !tier1_mac
 }
 
 /// Maximum number of command buffers for `MTLCommandQueue`s that we create.
@@ -876,6 +874,8 @@ impl super::CapabilitiesQuery {
         // front; see `render_icb_probe_allowed`.
         let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
         let indirect_command_buffers_rendering = probe_allowed
+            // MTLSimDevice aborts on `newIndirectCommandBufferWithDescriptor`
+            && !cfg!(target_abi = "sim")
             && available!(
                 macos = 10.15,
                 ios = 13.0,
@@ -2046,15 +2046,8 @@ mod tests {
         let tier2 = Some(MTLArgumentBuffersTier::Tier2);
         assert!(!render_icb_probe_allowed(false, OsType::Macos, tier1));
         assert!(render_icb_probe_allowed(false, OsType::Macos, tier2));
-        // The Simulator is excluded wherever the test runs.
-        assert_eq!(
-            render_icb_probe_allowed(false, OsType::Ios, tier1),
-            !cfg!(target_abi = "sim")
-        );
-        assert_eq!(
-            render_icb_probe_allowed(false, OsType::Ios, tier2),
-            !cfg!(target_abi = "sim")
-        );
+        assert!(render_icb_probe_allowed(false, OsType::Ios, tier1));
+        assert!(render_icb_probe_allowed(false, OsType::Ios, tier2));
         assert!(!render_icb_probe_allowed(true, OsType::Macos, tier2));
         assert!(!render_icb_probe_allowed(true, OsType::Ios, tier2));
     }

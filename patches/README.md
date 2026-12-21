@@ -27,15 +27,19 @@ patch.
   (`IcbContext::new` calls `icb_probe::supports_render_icb`). The probe is
   skipped on the devices that abort instead of failing it, which are
   recognised by a device name holding "virtual". The iOS Simulator's device is
-  `MTLSimDevice`, named "Apple iOS simulator GPU": the probe runs there and
-  Metal aborts the whole process — `-[MTLSimDevice
+  `MTLSimDevice`, named "Apple iOS simulator GPU": the probe ran there and
+  Metal aborted the whole process — `-[MTLSimDevice
   newIndirectCommandBufferWithDescriptor:maxCommandCount:options:]: failed
   assertion 'not supported in the simulator'`. Every device request on the
-  simulator ended this way. The patch excludes Simulator binaries
-  (`cfg!(target_abi = "sim")`) from the probe; multi-draws there keep the
-  per-draw indirect loop, which is all the probe ever decides. The binding
-  oracles run on a simulator in CI (`oracle_ios_simulator`).
+  simulator ended this way.
+- The patch is wgpu's own fix, carried verbatim: gfx-rs/wgpu#11209, merged on
+  2026-12-06, one day after the 31.0.1 release. It excludes Simulator binaries
+  (`cfg!(target_abi = "sim")`) from the probe, so multi-draws there keep the
+  per-draw indirect loop, which is all the probe ever decides. The report is
+  gfx-rs/wgpu#11504. The binding oracles run on a simulator in CI
+  (`oracle_ios_simulator`).
 - Target: wgpu-hal 31.0.1 (`vendor/wgpu-hal`).
 - Removal: drop the patch, the vendored copy, the `sources.lock.json` entry
-  and the `[patch.crates-io]` entry at the next wgpu bump, once wgpu-hal
-  skips the Simulator itself.
+  and the `[patch.crates-io]` entry at the first wgpu release that carries the
+  fix. The backport to the 31.x branch, gfx-rs/wgpu#11365, was still open on
+  2026-12-21.

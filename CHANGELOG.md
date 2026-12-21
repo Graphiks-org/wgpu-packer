@@ -8,7 +8,7 @@ All notable changes to wgpu-packer are documented in this file.
 
 ### Fixed
 
-- The iOS Simulator no longer aborts at device open. wgpu-hal 31.0.1 probes, at every Metal device open, whether the device executes GPU-generated render indirect command buffers, and the simulator's device aborts the process instead of failing the probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:...] failed assertion 'not supported in the simulator'`): every device request there died. A patch of wgpu-hal excludes Simulator binaries from the probe, so multi-draws on the simulator keep the per-draw indirect loop. The wgpu4k simulator suites found it; no host oracle could.
+- The iOS Simulator no longer aborts at device open. wgpu-hal 31.0.1 probes, at every Metal device open, whether the device executes GPU-generated render indirect command buffers, and the simulator's device aborts the process instead of failing the probe (`-[MTLSimDevice newIndirectCommandBufferWithDescriptor:...] failed assertion 'not supported in the simulator'`): every device request there died. The change is wgpu's own (gfx-rs/wgpu#11209, merged the day after the 31.0.1 release), carried verbatim on the published crate: Simulator binaries are excluded from the probe, so multi-draws on the simulator keep the per-draw indirect loop. No release carries it yet (the backport to the 31.x branch, gfx-rs/wgpu#11365, is pending). The wgpu4k simulator suites found it; no host oracle could.
 
 ### Added
 
