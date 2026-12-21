@@ -38,7 +38,7 @@ jobs:
       # Structural suites: they run locally but were
       # never enforced in CI — the unimplemented-stub list in particular.
       # Linux job: the shell scripts expect a POSIX toolchain.
-      - run: python3 tests/test_version.py && python3 tests/test_unimplemented.py && python3 tests/test_ci.py && python3 tests/test_manifest.py && python3 tests/test_android_targets.py
+      - run: python3 tests/test_version.py && python3 tests/test_unimplemented.py && python3 tests/test_ci.py && python3 tests/test_manifest.py && python3 tests/test_android_targets.py && python3 tests/test_patches.py
       - run: bash scripts/test_pipeline.sh && bash scripts/test_packaging.sh
 
   oracle_windows:
@@ -50,6 +50,18 @@ jobs:
           toolchain: 1.93.0
       - run: cargo test -p wgpu-packer-ffi
       - run: cargo test --release -p wgpu-packer-ffi
+
+  oracle_ios_simulator:
+    # The simulator is a device of its own: the three host oracles stayed
+    # green while wgpu-hal aborted every device open on it.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.93.0
+          targets: aarch64-apple-ios-sim
+      - run: scripts/test-ios-simulator.sh
 
   cinterop_smoke:
     # The contract as the real consumer sees it —
