@@ -25,6 +25,11 @@ version = "=31.0.1"
 package = "naga"
 version = "=31.0.1"
 
+# Carried patches (patches/README.md): a vendored crate replaces the registry
+# one while its patch is not upstream.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
 [profile.release]
 panic = "unwind"
 # rustc's own debuginfo stripping mis-aligns the LINKEDIT string pool of
