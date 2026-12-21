@@ -32,6 +32,27 @@ class CI(unittest.TestCase):
             self.assertIn("cargo test ", runs)
             self.assertIn("--release", runs)
 
+    def test_oracles_run_on_an_ios_simulator(self):
+        job = self.wf["jobs"]["oracle_ios_simulator"]
+        self.assertEqual("macos-15", job["runs-on"])
+        steps = str(job["steps"])
+        self.assertIn("aarch64-apple-ios-sim", steps)
+        self.assertIn("scripts/test-ios-simulator.sh", steps)
+
+    def test_carried_patches_are_checked_in_ci(self):
+        runs = str(self.wf["jobs"]["oracle_linux"]["steps"])
+        self.assertIn("tests/test_patches.py", runs)
+
+    def test_simulator_script_boots_a_simulator_and_spawns_the_test_executables(self):
+        with open("scripts/test-ios-simulator.sh") as f:
+            script = f.read()
+        self.assertIn("simctl boot ", script)
+        self.assertIn("simctl spawn ", script)
+        self.assertIn("--no-run", script)
+        # The CI forces cargo's colour on: its codes precede the executable
+        # lines, so the script must ask for plain text itself.
+        self.assertIn("CARGO_TERM_COLOR=never", script)
+
     def test_release_workflow_gated_on_tag_and_build(self):
         # Publication lives in its own workflow now, triggered by the `build`
         # run completing: artifacts are run-scoped, so a push-on-tag workflow

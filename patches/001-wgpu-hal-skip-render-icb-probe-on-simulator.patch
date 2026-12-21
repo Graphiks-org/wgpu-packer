@@ -1,0 +1,12 @@
+diff -ruN a/wgpu-hal-31.0.1/src/metal/adapter.rs b/wgpu-hal-31.0.1/src/metal/adapter.rs
+--- /src/metal/adapter.rs	2006-07-24 03:21:28
++++ /src/metal/adapter.rs	2026-12-21 18:19:02
+@@ -874,6 +874,8 @@
+         // front; see `render_icb_probe_allowed`.
+         let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
+         let indirect_command_buffers_rendering = probe_allowed
++            // MTLSimDevice aborts on `newIndirectCommandBufferWithDescriptor`
++            && !cfg!(target_abi = "sim")
+             && available!(
+                 macos = 10.15,
+                 ios = 13.0,
