@@ -4,6 +4,8 @@ All notable changes to wgpu-packer are documented in this file.
 
 ## [Unreleased]
 
+## [31.0.1.0] - 2026-12-21
+
 ### Changed
 
 - `WGPUFeatureName_CoreFeaturesAndLimits` is reported only by the adapters that support it (wgpu 31 parity), instead of unconditionally: a device request naming it is refused on an adapter that does not report it.
