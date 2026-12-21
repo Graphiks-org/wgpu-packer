@@ -58,11 +58,20 @@ Android: `-llog -landroid` · Windows MSVC: `user32 gdi32 dxgi d3d12 dxguid` · 
   by its `wgpuXxxRelease` function — strict 1:1 pairing; `wgpuXxxAddRef`
   if you copy the handle.
 - `wgpuInstanceEnumerateAdapters`: first call with `adapters == NULL` →
-  count; second call with an array of that size → fill.
-  **Every returned adapter must be Release'd.**
+  count; second call with an array of that size → fill. Both calls are
+  served by one enumeration, so the second never writes more adapters than
+  the first announced. **Every returned adapter must be Release'd.**
+- A surface frame (`wgpuSurfaceGetCurrentTexture`) that is released
+  without being presented is discarded — and only that frame: releasing
+  the handle of an earlier frame after the next one was acquired gives up
+  nothing.
 - `wgpuBufferGetMappedRange` is only valid between the delivery of the
   `map_async` and `wgpuBufferUnmap`; after `unmap` the function returns NULL
-  (never a crash).
+  (never a crash). A mapped range read on one thread never deadlocks with
+  an `unmap`, a `destroy` or a new mapping request on another thread: these
+  calls of the same buffer are serialized by the packer. A mapping
+  transition driven by a device poll on another thread (a device loss)
+  while a mapped range is read is not covered: it runs inside wgpu-core.
 - `MAP_WRITE` combines with `COPY_SRC`, `MAP_READ` with `COPY_DST` (WebGPU
   rule "MAP + opposite COPY") — any other combination is a validation
   error.
@@ -106,10 +115,19 @@ Android: `-llog -landroid` · Windows MSVC: `user32 gdi32 dxgi d3d12 dxguid` · 
   the packer's default handler **logs and ignores** (callbacks.rs: "log
   without panicking"), and validation errors from `wgpuQueueSubmit` as well
   as from a render bundle's `finish` are delivered to the device sink
-  (current error scope or uncaptured error handler).
+  (current error scope or uncaptured error handler). So are the errors
+  wgpu-core hands back unrouted: a refused `wgpuSurfaceConfigure`, a
+  refused `wgpuSurfaceGetCurrentTexture`, and the refusals of the BLAS
+  compaction entry points.
   Set `uncapturedErrorCallbackInfo.callback` in the `WGPUDeviceDescriptor`
   from the very first device to **consume** errors instead of leaving them
   to the default log.
+- **Callback ownership of the device handle**: the device-lost callback
+  receives a reference it OWNS (release it with `wgpuDeviceRelease`); the
+  uncaptured-error callback receives a BORROWED one (valid for the call
+  only: `wgpuDeviceAddRef` to keep it). An uncaptured error raised once the
+  device handle is released (through a queue or an encoder that outlived
+  it) is logged and reported to no callback.
 - **Device loss** is not a programming error (GPU reset, Android thermal,
   Windows TDR): also set `deviceLostCallbackInfo.callback` on every device
   to be notified and be able to rebuild your resources. Loss is detected
@@ -119,7 +137,8 @@ Android: `-llog -landroid` · Windows MSVC: `user32 gdi32 dxgi d3d12 dxguid` · 
   destroyed handles are maintained there until the callback fires, with no
   wait and no touch of a released handle), with no dedicated thread; the
   loss future (`wgpuDeviceGetLostFuture`, stable id per device) follows this
-  callback's mode.
+  callback's mode. The loss is delivered exactly once, whatever the calls
+  that race it (a `wgpuDeviceGetLostFuture` from another thread included).
 
 ## Parity extensions (chains, flags and entry points)
 
@@ -208,6 +227,12 @@ unchanged):
   `WGPUDx12BackendOptionsExtras` (Agility SDK: version, directory,
   fallback or error), chained on the instance descriptor. Both are read
   whether or not a `WGPUInstanceExtras` is chained.
+- `WGPUInstanceExtras.dxcMaxShaderModel`: `WGPUDxcMaxShaderModel_V6_1` to
+  `_V6_9` each cap the shader model of the DX12 adapter (the features
+  beyond it are not exposed). `_V6_0` (the zero of a zero-initialized
+  extras) and any other value leave the compiler's own maximum: a
+  zero-initialized `WGPUInstanceExtras` is not capped (it used to cap at
+  6.0). V6_8 and V6_9 are new enumerators.
 - Ray tracing: `WGPUAccelerationStructureBindingLayout` (chained on
   `WGPUBindGroupLayoutEntry`) and `WGPUAccelerationStructureBindingEntry`
   (chained on `WGPUBindGroupEntry`) bind one TLAS, or an array of them
@@ -305,17 +330,8 @@ Standard webgpu.h capabilities wired from wgpu 31 (no header change):
   `wgpuSupportedWGSLLanguageFeaturesFreeMembers`) report the extensions
   naga implements (five with the default `wgsl` feature).
 
-Documented limitations (not relayed by this packer yet, or no hook in
-wgpu-core/wgpu-types 31.0.1):
-
-- `WGPURequestAdapterOptions::featureLevel` is read and checked
-  (`Force32` logs a warning) but wgpu-types has no feature-level field:
-  Core and Compatibility are served by the same adapter query.
-- `wgpuGenerateReport` zero-fills its output struct and logs once:
-  wgpu-core 31 removed hub/registry reports — use
-  `wgpuDeviceGetInternalCounters` and `wgpuDeviceGetAllocatorReport`.
-- Compilation info is read directly from `wgpu-core` (`ShaderModule::compilation_info`):
-  messages without a source span report position 0.
+Native extensions carried from the earlier wgpu lines (wgpu.h, all
+implemented):
 
 - `wgpuDeviceCreateMeshPipeline` (WGPUMeshPipelineDescriptor: task +
   mesh + fragment stages, multiview, cache) and the four
@@ -328,25 +344,20 @@ wgpu-core/wgpu-types 31.0.1):
   parametric transfer functions, sample/load transforms),
   `wgpuExternalTextureDestroy`, real AddRef/Release, and the standard
   WGPUExternalTextureBindingEntry / BindingLayout chains wired in bind
-  groups. Requires the ExternalTextures feature. The web-only
-  copy_external_image_to_texture has no native equivalent (its sources
-  are web_sys types — documented limitation).
+  groups. Requires the ExternalTexture feature.
 - Diagnostics: `wgpuAdapterGetDownlevelCapabilities` (28
   WGPUNativeDownlevelFlags bits bit-for-bit + shader model),
   `wgpuAdapterGetPresentationTimestamp` (ns, 0 = invalid),
   `wgpuDeviceGetInternalCounters` (19 live resource/memory counters —
   the wgpu-types `counters` feature is enabled in this build) and
-  `wgpuDeviceGetAllocatorReport` (totals + allocation/block counts;
-  per-allocation detail is a documented follow-up).
-- `WGPUInstanceBackend_Noop`: the deterministic headless backend.
+  `wgpuDeviceGetAllocatorReport` (totals + allocation/block counts).
 - `WGPUMemoryHintsExtras` chained in the device descriptor: the
   allocator strategy (Performance / MemoryUsage / Manual with a
   sub-allocation block size range).
 - `WGPURequestAdapterOptionsExtras.applyLimitBuckets`: fingerprinting
   mitigation through wgt's limit bucketing.
 - Metal interop covers device, queue, texture and buffer
-  (`wgpuBufferGetNativeMetalBuffer`); texture-view and surface raw
-  handles have no public accessor in wgpu-hal 31.
+  (`wgpuBufferGetNativeMetalBuffer`).
 - Pipeline caches: `wgpuDeviceCreatePipelineCache` (seed data +
   fallback), `wgpuPipelineCacheGetData` (two-call), `wgpuPipelineCacheAddRef`
   / `wgpuPipelineCacheRelease`.
@@ -355,12 +366,51 @@ wgpu-core/wgpu-types 31.0.1):
 - Ray tracing (acceleration structures): `wgpuDeviceCreateBlas` /
   `wgpuDeviceCreateTlas` (flags, update mode, TLAS max instances),
   `wgpuCommandEncoderBuildAccelerationStructures` (triangle/AABB
-  geometries, TLAS packages with per-instance transforms),
-  `wgpuCommandEncoderMarkAccelerationStructuresBuilt`,
-  `wgpuBlasPrepareCompactAsync` (C callback + userdata) and
-  `wgpuBlasReadyForCompaction`. Ray QUERY happens in shaders (RayQuery);
+  geometries, TLAS packages with per-instance transforms; the builds
+  are tracked by that call itself — needs the experimental opt-in, the
+  RayQuery feature and the ray-tracing limits, requested from the
+  adapter). Compaction: `wgpuBlasPrepareCompactAsync` asks the compacted
+  size of a built BLAS created with `WGPUNativeAsFlags_AllowCompaction`
+  (its callback answers ok = 1 once the size is known; the return value
+  is the submission waited for, 0 also when no wait is needed — a
+  refusal returns 0, answers ok = 0 and reports its cause to the device
+  error handler exactly once), `wgpuBlasReadyForCompaction` tells the
+  size is known, `wgpuQueueCompactBlas` returns the compacted BLAS
+  (NULL on failure, reported). Ray QUERY happens in shaders (RayQuery);
   ray tracing pipelines, passes and TLAS bindings are exposed too (see
   above). The 8 ray-tracing limits are WGPUNativeLimits fields.
+
+Documented limitations (no hook in wgpu-core/wgpu-types 31.0.1, or no
+native equivalent):
+
+- `WGPURequestAdapterOptions::featureLevel` is read and checked
+  (`Force32` logs a warning) but wgpu-types has no feature-level field:
+  Core and Compatibility are served by the same adapter query.
+- `wgpuGenerateReport` zero-fills its output struct and logs once:
+  wgpu-core 31 removed hub/registry reports — use
+  `wgpuDeviceGetInternalCounters` and `wgpuDeviceGetAllocatorReport`.
+- Compilation info is read directly from `wgpu-core` (`ShaderModule::compilation_info`):
+  messages without a source span report position 0.
+- `copy_external_image_to_texture` has no native equivalent (its sources
+  are web_sys types).
+- Texture-view and surface raw handles have no public accessor in
+  wgpu-hal 31.
+- `wgpuDeviceGetAllocatorReport` gives totals and counts; per-allocation
+  detail is a follow-up.
+- `wgpuCommandEncoderMarkAccelerationStructuresBuilt` records nothing
+  (kept for the C ABI): wgpu tracks the builds of
+  `wgpuCommandEncoderBuildAccelerationStructures` itself, and the mark
+  only serves builds encoded through the raw HAL encoder, which this
+  packer does not expose. A warning says so once.
+- `WGPUInstanceBackend_Noop` (wgpu.h): this packer is built without
+  wgpu-core's `noop` backend, so no adapter answers to it.
+- `WGPUTextureUsage_StorageAttachment` (webgpu.h, 0x40): wgpu-types 31
+  has no such texture usage, it is mapped in neither direction.
+- Five standard `WGPUFeatureName`s have no wgpu 31.0.1 feature behind
+  them (`TextureFormatsTier1`, `TextureFormatsTier2`, `SubgroupSizeControl`,
+  `TextureCompressionUnaligned`, `AtomicVec2uMinMax`): no adapter reports
+  them, and a device request naming one leaves it out, with a warning in
+  the log.
 
 ## 6. Unimplemented functions
 
